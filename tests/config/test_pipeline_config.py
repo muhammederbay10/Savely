@@ -34,6 +34,8 @@ REQUIRED_VARIABLES = {
     "INDEXING_STALE_AFTER_SECONDS": "1800",
     "INDEXING_SWEEP_BATCH_SIZE": "100",
     "INDEXING_JOB_TIMEOUT_SECONDS": "600",
+    "FAILURE_NOTICE_TIMEOUT_SECONDS": "10",
+    "FAILURE_NOTICE_MAX_OUTPUT_TOKENS": "1000",
 }
 
 
@@ -76,6 +78,8 @@ def test_every_pipeline_setting_is_required(
         ("CLASSIFY_IS_LIST_MIN_PROBABILITY", "nan"),
         ("TRANSCRIPT_MIN_SPEECH_CHARACTERS", "0"),
         ("INDEXING_MAX_TRIES", "0"),
+        ("FAILURE_NOTICE_TIMEOUT_SECONDS", "0"),
+        ("FAILURE_NOTICE_MAX_OUTPUT_TOKENS", "0"),
     ],
 )
 def test_out_of_range_pipeline_settings_are_rejected(
@@ -116,6 +120,16 @@ def test_the_clean_up_reserve_must_cover_stopping_a_media_tool(
     environment.setenv("MEDIA_TOOL_STOP_TIMEOUT_SECONDS", "16")
 
     with pytest.raises(ValidationError, match="twice media_tool_stop_timeout_seconds"):
+        load()
+
+
+@pytest.mark.parametrize("notice_timeout", ["20", "25"])
+def test_the_failure_notice_leaves_time_to_send_it_within_the_recording_allowance(
+    environment: pytest.MonkeyPatch, notice_timeout: str
+) -> None:
+    environment.setenv("FAILURE_NOTICE_TIMEOUT_SECONDS", notice_timeout)
+
+    with pytest.raises(ValidationError, match="failure_notice_timeout_seconds must be shorter"):
         load()
 
 

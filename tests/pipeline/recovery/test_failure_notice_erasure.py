@@ -1,4 +1,4 @@
-"""The collection confirmation of a failed item never outlives "delete my data" (SAV-39).
+"""The failure notice of a failed item never outlives "delete my data" (SAV-39, SAV-46).
 
 These tests need Postgres with PostGIS and pgvector (`TEST_DATABASE_ADMIN_URL`)
 and Redis (`TEST_REDIS_URL`). Their writes are committed, so the eraser and the
@@ -24,14 +24,13 @@ from app.ingestion.jobs import ArqJobQueue
 from app.ingestion.repository import lock_user
 from app.ingestion.service import IngestionOutcome, IngestionService
 from app.ingestion.session_state import RedisIngestionState
-from app.pipeline.recovery.acknowledgment import (
-    CollectionAcknowledger,
-    CollectionAcknowledgment,
-    claim_collection_acknowledgment,
+from app.pipeline.recovery.failure_notice import (
+    FailureNotice,
+    claim_failure_notice,
 )
 from app.pipeline.recovery.runs import RunStatus, Step, load_item
-from app.pipeline.steps.confirm import SaveConfirmer
 from tests.pipeline.harness import Pipeline, add_item, add_user
+from tests.pipeline.notices import notice_text
 from tests.pipeline.support import RecordingMessenger, capture_event
 from tests.webhooks import RecordingJobQueue
 
@@ -43,6 +42,7 @@ ERASURE_WAITS_SECONDS = 0.5
 INGESTION_MAX_SECONDS = 5.0
 OVERLAP_WAIT_SECONDS = 0.5
 HINT_WINDOW_SECONDS = 30
+NOTICE = notice_text("tr", COLLECTION)
 
 
 class PausedMessenger(RecordingMessenger):
@@ -70,6 +70,7 @@ def pipeline(committed_pipeline: Pipeline) -> Pipeline:
 def messenger(pipeline: Pipeline) -> Iterator[PausedMessenger]:
     """A paused Send API, always let go: a failed test never leaves a send holding locks."""
     paused = PausedMessenger()
+    pipeline.messenger = paused
     yield paused
     paused.release.set()
 
@@ -86,8 +87,8 @@ def eraser(pipeline: Pipeline, redis: ArqRedis) -> UserDataEraser:
     )
 
 
-async def failed_named_item(pipeline: Pipeline) -> CollectionAcknowledgment:
-    """A named item whose indexing failed for good, with its confirmation claimed."""
+async def failed_named_item(pipeline: Pipeline) -> FailureNotice:
+    """A named item whose indexing failed for good, with its notice claimed."""
     user_id = await add_user(pipeline.sessions, language="tr")
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
     async with pipeline.sessions() as session, session.begin():
@@ -99,12 +100,12 @@ async def failed_named_item(pipeline: Pipeline) -> CollectionAcknowledgment:
         )
         item = await load_item(session, item_id)
         assert item is not None
-        claimed = await claim_collection_acknowledgment(session, item)
+        claimed = await claim_failure_notice(session, item)
     assert claimed is not None
     return claimed
 
 
-async def left_of(pipeline: Pipeline, claimed: CollectionAcknowledgment) -> tuple[int, int, int]:
+async def left_of(pipeline: Pipeline, claimed: FailureNotice) -> tuple[int, int, int]:
     """How many of the user's rows, items and step rows are left."""
     async with pipeline.sessions() as session:
         users = await session.scalar(
@@ -153,24 +154,24 @@ async def test_a_user_deleted_after_the_claim_gets_no_dm_and_nothing_is_recreate
     pipeline: Pipeline, ingestion_redis: ArqRedis
 ) -> None:
     claimed = await failed_named_item(pipeline)
-    acknowledger = CollectionAcknowledger(pipeline.sessions, SaveConfirmer(pipeline.messenger))
+    notifier = pipeline.notifier()
     assert await eraser(pipeline, ingestion_redis).erase(claimed.user_id) == 1
     assert await left_of(pipeline, claimed) == (0, 0, 0)
 
-    await acknowledger.send(claimed)
+    await notifier.send(claimed)
 
     assert pipeline.messenger.sent == []
     assert await left_of(pipeline, claimed) == (0, 0, 0)
     assert await redis_keys_of(ingestion_redis, claimed.user_id) == []
 
 
-async def test_deletion_waits_for_an_acknowledgment_being_sent_and_then_erases_everything(
+async def test_deletion_waits_for_a_notice_being_sent_and_then_erases_everything(
     pipeline: Pipeline, ingestion_redis: ArqRedis, messenger: PausedMessenger
 ) -> None:
     claimed = await failed_named_item(pipeline)
-    acknowledger = CollectionAcknowledger(pipeline.sessions, SaveConfirmer(messenger))
+    notifier = pipeline.notifier()
 
-    sending = asyncio.create_task(acknowledger.send(claimed))
+    sending = asyncio.create_task(notifier.send(claimed))
     await entered_send(messenger)
     erasing = asyncio.create_task(eraser(pipeline, ingestion_redis).erase(claimed.user_id))
     await asyncio.sleep(ERASURE_WAITS_SECONDS)
@@ -182,19 +183,19 @@ async def test_deletion_waits_for_an_acknowledgment_being_sent_and_then_erases_e
     await sending
     assert await erasing == 1
 
-    assert [text for _, text in messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
+    assert [text for _, text in messenger.sent] == [NOTICE]
     assert await left_of(pipeline, claimed) == (0, 0, 0)
     assert await redis_keys_of(ingestion_redis, claimed.user_id) == []
-    await acknowledger.send(claimed)
+    await notifier.send(claimed)
     assert len(messenger.sent) == 1
     assert await left_of(pipeline, claimed) == (0, 0, 0)
 
 
-async def test_new_messages_are_ingested_while_an_acknowledgment_is_being_sent(
+async def test_new_messages_are_ingested_while_a_notice_is_being_sent(
     pipeline: Pipeline, ingestion_redis: ArqRedis, messenger: PausedMessenger
 ) -> None:
     claimed = await failed_named_item(pipeline)
-    acknowledger = CollectionAcknowledger(pipeline.sessions, SaveConfirmer(messenger))
+    notifier = pipeline.notifier()
     jobs = RecordingJobQueue()
     ingestion = IngestionService(
         pipeline.sessions,
@@ -202,7 +203,7 @@ async def test_new_messages_are_ingested_while_an_acknowledgment_is_being_sent(
         RedisIngestionState(ingestion_redis, STATE_LIFETIME),
         timedelta(seconds=HINT_WINDOW_SECONDS),
     )
-    sending = asyncio.create_task(acknowledger.send(claimed))
+    sending = asyncio.create_task(notifier.send(claimed))
     await entered_send(messenger)
 
     # The send holds the user's row only against "delete my data", not against the webhook.
@@ -217,7 +218,7 @@ async def test_new_messages_are_ingested_while_an_acknowledgment_is_being_sent(
     assert not sending.done()
     messenger.release.set()
     await asyncio.wait_for(sending, INGESTION_MAX_SECONDS)
-    assert [text for _, text in messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
+    assert [text for _, text in messenger.sent] == [NOTICE]
     await ingestion_state_cleanup(ingestion_redis, claimed.user_id)
 
 
@@ -225,18 +226,18 @@ async def test_overlapping_sends_of_one_claim_send_it_once(
     pipeline: Pipeline, messenger: PausedMessenger
 ) -> None:
     claimed = await failed_named_item(pipeline)
-    acknowledger = CollectionAcknowledger(pipeline.sessions, SaveConfirmer(messenger))
+    notifier = pipeline.notifier()
 
-    first = asyncio.create_task(acknowledger.send(claimed))
+    first = asyncio.create_task(notifier.send(claimed))
     await entered_send(messenger)
-    second = asyncio.create_task(acknowledger.send(claimed))
+    second = asyncio.create_task(notifier.send(claimed))
     # The second waits for the first's claim; it never reaches the Send API meanwhile.
     done, _ = await asyncio.wait({second}, timeout=OVERLAP_WAIT_SECONDS)
     assert done == set()
     messenger.release.set()
     await asyncio.wait_for(asyncio.gather(first, second), INGESTION_MAX_SECONDS)
 
-    assert [text for _, text in messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
+    assert [text for _, text in messenger.sent] == [NOTICE]
     async with pipeline.sessions() as session:
         status = await session.scalar(
             select(EnrichmentRun.status).where(
@@ -245,3 +246,28 @@ async def test_overlapping_sends_of_one_claim_send_it_once(
             )
         )
     assert status == RunStatus.DONE
+
+
+async def test_a_collection_named_after_the_failure_but_before_the_notice_is_in_it(
+    pipeline: Pipeline,
+) -> None:
+    """The chat worker leaves a failed item's label to its notice, which reads it when sent."""
+    user_id = await add_user(pipeline.sessions, language="tr")
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    async with pipeline.sessions() as session, session.begin():
+        assert await lock_user(session, user_id)
+        await session.execute(
+            update(SavedItem).where(SavedItem.id == item_id).values(status=ItemStatus.FAILED)
+        )
+        item = await load_item(session, item_id)
+        assert item is not None
+        claimed = await claim_failure_notice(session, item)
+    assert claimed is not None
+    async with pipeline.sessions() as session, session.begin():
+        await session.execute(
+            update(SavedItem).where(SavedItem.id == item_id).values(collection=COLLECTION)
+        )
+
+    await pipeline.notifier().send(claimed)
+
+    assert [text for _, text in pipeline.messenger.sent] == [NOTICE]

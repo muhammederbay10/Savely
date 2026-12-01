@@ -20,12 +20,12 @@ response agent runs:
 4. Under the user's row lock again, the decision is kept in the receipt and,
    for a hint, the item gets its collection, in one go. Whether the item's
    save confirmation will miss it is read under the same lock and kept too
-   (`confirm_collection`): the confirmation had already started, or the
-   item's indexing failed for good, so no confirmation will come. Only then
+   (`confirm_collection`): the confirmation had already started. Only then
    does the chat worker send one short collection confirmation, and on every
-   try it decides the same. An item whose indexing fails for good after the
-   label was set gets that confirmation from the indexer instead
-   (`app.pipeline.recovery.acknowledgment`).
+   try it decides the same. An item whose indexing failed for good, before or
+   after the label, gets no "Saved to …": its failure notice names the
+   collection instead, unless it was sent before the label arrived
+   (`app.pipeline.recovery.failure_notice`, SAV-46).
 
 The receipt in Redis is written before the database commits. If the commit
 fails, the label is set again under the lock before a hint is followed, by a
@@ -51,7 +51,7 @@ from app.ingestion.repository import is_unlabelled_item, lock_user, set_collecti
 from app.ingestion.session_state import RedisIngestionState, TextReceipt, TextRoute
 from app.models.base import Classifier, YesNoAnswer, YesNoQuestion
 from app.models.errors import ModelError
-from app.pipeline.recovery.runs import save_confirmation_misses_collection
+from app.pipeline.recovery.runs import collection_needs_own_confirmation
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +246,7 @@ class TextRouter:
             return None
         # Under the row lock the indexer also takes to start the save
         # confirmation and to fail the item.
-        missed = await save_confirmation_misses_collection(session, receipt.saved_item_id)
+        missed = await collection_needs_own_confirmation(session, receipt.saved_item_id)
         return receipt.model_copy(
             update={"route": TextRoute.COLLECTION_HINT, "confirm_collection": missed}
         )

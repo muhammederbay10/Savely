@@ -1,4 +1,4 @@
-"""Save confirmations and collection confirmations quote the reel they are about (SAV-41).
+"""Save confirmations quote the reel they are about (SAV-41).
 
 The message ids come from the recorded, anonymized webhooks of a DM share and
 of a save into the collaborative collection (`tests/fixtures/webhooks/`). The
@@ -59,23 +59,6 @@ async def test_the_save_confirmation_quotes_the_saved_reel(webhook: str) -> None
 
     assert replied_to(under_test.api.bodies()) == [message_id]
     assert confirmation.status is ConfirmationStatus.SENT
-    assert confirmation.to_output()["quote"] == QuoteOutcome.QUOTED
-
-
-@pytest.mark.parametrize("webhook", [DM_SHARE, COLLECTION_SAVE])
-async def test_the_collection_confirmation_quotes_the_saved_reel(webhook: str) -> None:
-    message_id = saved_message_id(webhook)
-    under_test = build_messenger([sent()])
-
-    confirmation = await SaveConfirmer(under_test.messenger).confirm_collection(
-        recipient_id=RECIPIENT_ID,
-        language="en",
-        collection="Food",
-        source_message_id=message_id,
-        last_user_message_at=NOW,
-    )
-
-    assert replied_to(under_test.api.bodies()) == [message_id]
     assert confirmation.to_output()["quote"] == QuoteOutcome.QUOTED
 
 

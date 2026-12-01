@@ -66,7 +66,8 @@ from app.pipeline.media.storage import LocalMediaStore
 from app.pipeline.media.tools import FfmpegMediaTools
 from app.pipeline.payloads import CapturePayloads
 from app.pipeline.prompts import PIPELINE_PROMPTS
-from app.pipeline.recovery.acknowledgment import CollectionAcknowledger
+from app.pipeline.recovery.failure_notice import FailureNotifier
+from app.pipeline.recovery.notice_wording import FAILURE_NOTICE_PROMPTS, FailureNoticeWriter
 from app.pipeline.recovery.sweeper import StuckItemSweeper
 from app.pipeline.steps.classify import PostClassifier
 from app.pipeline.steps.confirm import SaveConfirmer
@@ -196,7 +197,17 @@ async def start_worker(ctx: JobContext) -> None:
         match_candidates=pipeline_settings.vocab_match_candidates,
     )
     # Instagram is the only platform with a messenger so far (ARCHITECTURE §3.1).
-    confirmer = SaveConfirmer(InstagramMessenger(messenger_http, get_messenger_settings()))
+    messenger = InstagramMessenger(messenger_http, get_messenger_settings())
+    failure_notifier = FailureNotifier(
+        sessions,
+        messenger,
+        FailureNoticeWriter(
+            models.text_generator,
+            FAILURE_NOTICE_PROMPTS,
+            timeout_seconds=pipeline_settings.failure_notice_timeout_seconds,
+            max_output_tokens=pipeline_settings.failure_notice_max_output_tokens,
+        ),
+    )
     steps = PipelineSteps(
         fetcher=MediaFetcher(
             media_http,
@@ -231,7 +242,7 @@ async def start_worker(ctx: JobContext) -> None:
             sessions, models.classifier, models.embedder, PIPELINE_PROMPTS, rules
         ),
         embedder=ItemEmbedder(models.embedder),
-        confirmer=confirmer,
+        confirmer=SaveConfirmer(messenger),
         store=store,
     )
     ctx[_RESOURCES] = WorkerResources(
@@ -241,6 +252,7 @@ async def start_worker(ctx: JobContext) -> None:
             steps,
             CONTENT_TYPES,
             PIPELINE_PROMPTS,
+            failure_notifier,
             alias_min_probability=rules.alias_min_probability,
             run_deadline_seconds=pipeline_settings.indexing_run_deadline_seconds,
             failure_recording_seconds=pipeline_settings.indexing_failure_recording_seconds,
@@ -253,7 +265,7 @@ async def start_worker(ctx: JobContext) -> None:
             stale_after_seconds=pipeline_settings.indexing_stale_after_seconds,
             max_tries=pipeline_settings.indexing_max_tries,
             batch_size=pipeline_settings.indexing_sweep_batch_size,
-            acknowledger=CollectionAcknowledger(sessions, confirmer),
+            notifier=failure_notifier,
         ),
         retry_delay_seconds=pipeline_settings.indexing_retry_delay_seconds,
         close=partial(_close, engine, (model_http, media_http, messenger_http)),

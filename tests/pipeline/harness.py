@@ -15,7 +15,8 @@ from app.models.errors import ModelError
 from app.models.fakes import FakeEmbedder, FakeGenerator, FakeTranscriber
 from app.pipeline.indexer import ItemIndexer, PipelineSteps
 from app.pipeline.media.storage import LocalMediaStore
-from app.pipeline.recovery.acknowledgment import CollectionAcknowledger
+from app.pipeline.recovery.failure_notice import FailureNotifier
+from app.pipeline.recovery.notice_wording import FAILURE_NOTICE_PROMPTS, FailureNoticeWriter
 from app.pipeline.recovery.sweeper import Requeuer, StuckItemSweeper, SweepReport
 from app.pipeline.steps.classify import PostClassifier
 from app.pipeline.steps.confirm import SaveConfirmer
@@ -26,6 +27,7 @@ from app.pipeline.steps.transcribe import SpeechToText
 from app.pipeline.vocabulary.normalize import Normalizer, VocabularyRules
 from app.types.registry import CONTENT_TYPES
 from tests.database import TEST_EMBEDDING_DIMENSION
+from tests.pipeline.notices import NoticeModel
 from tests.pipeline.support import (
     TEST_PROMPTS,
     FakeMediaTools,
@@ -40,6 +42,8 @@ FAILURE_RECORDING_SECONDS = 10.0
 MAX_TRIES = 3
 STALE_AFTER_SECONDS = 300.0
 SWEEP_BATCH_SIZE = 10
+NOTICE_TIMEOUT_SECONDS = 5.0
+NOTICE_MAX_OUTPUT_TOKENS = 400
 RULES = VocabularyRules(
     privacy_min_probability=0.9,
     alias_min_probability=0.9,
@@ -85,6 +89,7 @@ class Pipeline:
         default_factory=lambda: FakeEmbedder(dimensions=TEST_EMBEDDING_DIMENSION)
     )
     messenger: RecordingMessenger = field(default_factory=RecordingMessenger)
+    notice_model: NoticeModel = field(default_factory=NoticeModel)
     payloads: MemoryPayloads = field(default_factory=MemoryPayloads)
 
     def script(
@@ -103,6 +108,19 @@ class Pipeline:
     @property
     def store(self) -> LocalMediaStore:
         return LocalMediaStore(self.media_root)
+
+    def notifier(self, sessions: object | None = None) -> FailureNotifier:
+        """Build the failure notifier on the pipeline's messenger and notice model."""
+        return FailureNotifier(
+            sessions or self.sessions,  # type: ignore[arg-type]
+            self.messenger,
+            FailureNoticeWriter(
+                self.notice_model,
+                FAILURE_NOTICE_PROMPTS,
+                timeout_seconds=NOTICE_TIMEOUT_SECONDS,
+                max_output_tokens=NOTICE_MAX_OUTPUT_TOKENS,
+            ),
+        )
 
     def normalizer(self) -> Normalizer:
         return Normalizer(self.sessions, self.classifier, self.embedder, TEST_PROMPTS, RULES)
@@ -156,6 +174,7 @@ class Pipeline:
             steps,
             CONTENT_TYPES,
             TEST_PROMPTS,
+            self.notifier(sessions),
             alias_min_probability=RULES.alias_min_probability,
             run_deadline_seconds=run_deadline_seconds,
             failure_recording_seconds=failure_recording_seconds,
@@ -179,10 +198,7 @@ class Pipeline:
             stale_after_seconds=stale_after_seconds,
             max_tries=max_tries,
             batch_size=batch_size,
-            acknowledger=CollectionAcknowledger(
-                sessions or self.sessions,  # type: ignore[arg-type]
-                SaveConfirmer(self.messenger),
-            ),
+            notifier=self.notifier(sessions),
         )
 
 

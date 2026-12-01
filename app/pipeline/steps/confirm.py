@@ -13,8 +13,8 @@ when that language has no wording yet, it is written in English, the owner's
 choice on SAV-14 (18 Nov 2026); the language is never guessed from the post.
 The output records which happened.
 
-Both the save confirmation and the collection confirmation reply to the
-message the item was saved with, so the user sees which reel they are about
+The save confirmation replies to the message the item was saved with, so
+the user sees which reel it is about
 (`app.agent.replies.quoting`, SAV-41). When Meta refuses the reply, the same
 text is sent once without the quote; the output records which happened.
 A failed send is recorded and not tried again, because a message whose
@@ -34,7 +34,6 @@ from app.agent.replies.templates import (
     ReplyWording,
     ReplyWordingUnavailableError,
     SavedItemSummary,
-    collection_confirmation,
     reply_wording,
     save_confirmation,
 )
@@ -167,39 +166,6 @@ class SaveConfirmer:
             lambda wording: save_confirmation(
                 SavedItemSummary(category=category, collection=collection), wording
             ),
-        )
-
-    async def confirm_collection(
-        self,
-        *,
-        recipient_id: str | None,
-        language: str | None,
-        collection: str,
-        source_message_id: str | None,
-        last_user_message_at: datetime,
-    ) -> Confirmation:
-        """Tell the user which collection their item is in, when no save confirmation will.
-
-        Sent for an item whose indexing failed for good (decision record 0018),
-        quoting the message it was saved with.
-
-        Args:
-            recipient_id: The user's id on the item's platform.
-            language: The user's language from their profile; `None` while unknown.
-            collection: The collection the user named for the item.
-            source_message_id: The item's `source_message_id`, the message to
-                reply to; `None` sends a plain message.
-            last_user_message_at: When the user sent the share.
-
-        Returns:
-            Whether the confirmation was sent, skipped or failed.
-        """
-        return await self._send(
-            recipient_id,
-            language,
-            source_message_id,
-            last_user_message_at,
-            lambda wording: collection_confirmation(collection, wording),
         )
 
     async def _send(

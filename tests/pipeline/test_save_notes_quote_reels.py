@@ -19,7 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.adapters.instagram import InstagramShare, parse_webhook
 from app.db.models import EnrichmentRun
 from app.pipeline.indexer import IndexOutcome
+from tests.agent.support import build_messenger, json_response, sent
 from tests.pipeline.harness import Pipeline, add_item, add_user
+from tests.pipeline.notices import notice_text
 from tests.pipeline.support import capture_event, open_extraction, structured_reply, transcript
 
 REELS_IN_A_ROW = 3
@@ -75,9 +77,7 @@ async def test_three_reels_in_a_row_each_get_a_confirmation_quoting_their_own_re
         assert (await confirm_output(pipeline, item_id))["quote"] == "quoted"
 
 
-async def test_the_collection_confirmation_after_a_failed_save_quotes_its_reel(
-    pipeline: Pipeline,
-) -> None:
+async def test_the_notice_of_a_failed_save_quotes_its_reel(pipeline: Pipeline) -> None:
     user_id = await add_user(pipeline.sessions)
     event = capture_event(user_id, media_url=None)
     item_id = await add_item(pipeline.sessions, pipeline, event, collection="Food")
@@ -85,6 +85,27 @@ async def test_the_collection_confirmation_after_a_failed_save_quotes_its_reel(
     outcome = await pipeline.indexer().index(user_id, item_id)
 
     assert outcome is IndexOutcome.FAILED
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved to Food"]
+    assert [text for _, text in pipeline.messenger.sent] == [notice_text("en", "Food")]
     assert pipeline.messenger.replied_to == [event.source_message_id]
     assert (await confirm_output(pipeline, item_id))["quote"] == "quoted"
+
+
+async def test_a_failure_notice_whose_quote_is_refused_is_sent_once_as_a_plain_message(
+    pipeline: Pipeline,
+) -> None:
+    under_test = build_messenger(
+        [json_response("synthetic_error_invalid_parameter.json", 400), sent()]
+    )
+    pipeline.messenger = under_test.messenger  # type: ignore[assignment]
+    user_id = await add_user(pipeline.sessions)
+    event = capture_event(user_id, media_url=None)
+    item_id = await add_item(pipeline.sessions, pipeline, event)
+
+    assert await pipeline.indexer().index(user_id, item_id) is IndexOutcome.FAILED
+
+    bodies = under_test.api.bodies()
+    assert [body.get("reply_to") for body in bodies] == [  # type: ignore[attr-defined]
+        {"mid": event.source_message_id},
+        None,
+    ]
+    assert (await confirm_output(pipeline, item_id))["quote"] == "refused_sent_plain"
