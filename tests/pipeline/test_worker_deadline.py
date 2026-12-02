@@ -16,6 +16,8 @@ and Redis (`TEST_REDIS_URL`).
 """
 
 import asyncio
+import contextlib
+import signal
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -25,6 +27,7 @@ from typing import Any
 import pytest
 from arq.connections import ArqRedis
 from arq.jobs import Job
+from arq.worker import Worker
 from sqlalchemy import URL, func, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -84,6 +87,33 @@ def startup_with(indexer: ItemIndexer) -> Callable[[dict[str, Any]], Awaitable[N
     return startup
 
 
+def burst_worker(
+    settings: Settings,
+    redis: ArqRedis,
+    indexer: ItemIndexer,
+    *,
+    max_tries: int,
+    run_deadline_seconds: float,
+    recording_seconds: float,
+    cleanup_reserve_seconds: float,
+    job_timeout_seconds: float,
+) -> Worker:
+    """Build the app's worker, to run until its queue is empty."""
+    worker_settings = pipeline_settings(
+        indexing_max_tries=max_tries,
+        indexing_run_deadline_seconds=run_deadline_seconds,
+        indexing_failure_recording_seconds=recording_seconds,
+        indexing_cleanup_reserve_seconds=cleanup_reserve_seconds,
+        # The reserve must cover stopping a media tool twice over.
+        media_tool_stop_timeout_seconds=cleanup_reserve_seconds / 2,
+        indexing_job_timeout_seconds=job_timeout_seconds,
+    )
+    # The worker borrows the fixture's Redis client, which the fixture closes.
+    return build_worker(
+        settings, worker_settings, on_startup=startup_with(indexer), redis_pool=redis, burst=True
+    )
+
+
 async def run_burst_worker(
     settings: Settings,
     redis: ArqRedis,
@@ -96,22 +126,28 @@ async def run_burst_worker(
     job_timeout_seconds: float,
 ) -> float:
     """Run the app's worker until its queue is empty; return how long that took."""
-    worker_settings = pipeline_settings(
-        indexing_max_tries=max_tries,
-        indexing_run_deadline_seconds=run_deadline_seconds,
-        indexing_failure_recording_seconds=recording_seconds,
-        indexing_cleanup_reserve_seconds=cleanup_reserve_seconds,
-        # The reserve must cover stopping a media tool twice over.
-        media_tool_stop_timeout_seconds=cleanup_reserve_seconds / 2,
-        indexing_job_timeout_seconds=job_timeout_seconds,
-    )
-    worker = build_worker(
-        settings, worker_settings, on_startup=startup_with(indexer), redis_pool=redis, burst=True
+    worker = burst_worker(
+        settings,
+        redis,
+        indexer,
+        max_tries=max_tries,
+        run_deadline_seconds=run_deadline_seconds,
+        recording_seconds=recording_seconds,
+        cleanup_reserve_seconds=cleanup_reserve_seconds,
+        job_timeout_seconds=job_timeout_seconds,
     )
     started = time.monotonic()
-    # The worker borrows the fixture's Redis client, which the fixture closes.
     await worker.main()
     return time.monotonic() - started
+
+
+async def stop_worker(worker: Worker, running: asyncio.Task[None]) -> None:
+    """Stop a running worker as a shutdown signal does; arq queues its cancelled job again."""
+    worker.handle_sig(signal.SIGTERM)
+    await asyncio.gather(*worker.tasks.values(), return_exceptions=True)
+    running.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await running
 
 
 async def queue_index_job(job_queue: ArqJobQueue, user_id: uuid.UUID, item_id: uuid.UUID) -> None:
@@ -177,19 +213,20 @@ async def index_with_lock(
     return item_id, await result_of(redis, item_id)
 
 
-class UnlockingPayloads:
-    """Releases the owner's lock as the given run starts, before its payload is read."""
+class HoldingPayloads:
+    """Lets the given run start, then holds it at its payload read until it is cancelled."""
 
-    def __init__(self, inner: MemoryPayloads, lock: OwnerLock, *, on_read: int) -> None:
+    def __init__(self, inner: MemoryPayloads, *, on_read: int) -> None:
         self.inner = inner
-        self.lock = lock
         self.on_read = on_read
         self.reads = 0
+        self.reached = asyncio.Event()
 
     async def capture(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> CaptureEvent | None:
         self.reads += 1
         if self.reads == self.on_read:
-            await self.lock.release()
+            self.reached.set()
+            await asyncio.Event().wait()
         return await self.inner.capture(user_id, saved_item_id)
 
 
@@ -200,43 +237,57 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
     ingestion_redis: ArqRedis,
     job_queue: ArqJobQueue,
 ) -> None:
-    # Two runs wait for the owner's row, each gives up at its deadline and runs
-    # again; between them the lock outlasts arq's limit. The third run starts
-    # after the lock is gone, so it has its whole budget, and gets through.
+    # Two runs wait for the owner's row; each gives up at its deadline and arq
+    # runs the job again, while the lock outlasts arq's limit. When a third run
+    # starts, its worker is stopped and the lock released. No run got past the
+    # lock, so no try was spent; a worker with the standard budget then
+    # indexes the item, so its outcome doesn't depend on how fast it runs.
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
     # Queued before the lock, so a queue that fails leaves no row locked.
     await queue_index_job(job_queue, user_id, item_id)
     lock = OwnerLock(committed_engine, user_id)
     await lock.hold()
-    payloads = UnlockingPayloads(pipeline.payloads, lock, on_read=3)
-    # The run that gets through does every step inside one deadline. Its budget
-    # covers that on a loaded machine; arq's limit stays shorter than two
-    # stalled runs (deadline plus recording each), so the lock outlasts it.
-    run_deadline_seconds = 0.6
-    recording_seconds = 0.45
-    cleanup_reserve_seconds = 0.3
-    job_timeout_seconds = 1.5
-
+    payloads = HoldingPayloads(pipeline.payloads, on_read=3)
+    job_timeout_seconds = 1.0
+    stalling = burst_worker(
+        settings,
+        ingestion_redis,
+        pipeline.indexer(
+            payloads=payloads, run_deadline_seconds=0.4, failure_recording_seconds=0.3, max_tries=12
+        ),
+        max_tries=12,
+        run_deadline_seconds=0.4,
+        recording_seconds=0.3,
+        cleanup_reserve_seconds=0.2,
+        job_timeout_seconds=job_timeout_seconds,
+    )
+    running = asyncio.create_task(stalling.main())
+    third_run = asyncio.create_task(payloads.reached.wait())
     try:
-        await run_burst_worker(
-            settings,
-            ingestion_redis,
-            pipeline.indexer(
-                payloads=payloads,
-                run_deadline_seconds=run_deadline_seconds,
-                failure_recording_seconds=recording_seconds,
-                max_tries=12,
-            ),
-            max_tries=12,
-            run_deadline_seconds=run_deadline_seconds,
-            recording_seconds=recording_seconds,
-            cleanup_reserve_seconds=cleanup_reserve_seconds,
-            job_timeout_seconds=job_timeout_seconds,
-        )
+        await asyncio.wait({running, third_run}, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        third_run.cancel()
+        await stop_worker(stalling, running)
         await lock.release()
 
+    standard = pipeline_settings()
+    await run_burst_worker(
+        settings,
+        ingestion_redis,
+        pipeline.indexer(
+            run_deadline_seconds=standard.indexing_run_deadline_seconds,
+            failure_recording_seconds=standard.indexing_failure_recording_seconds,
+            max_tries=12,
+        ),
+        max_tries=12,
+        run_deadline_seconds=standard.indexing_run_deadline_seconds,
+        recording_seconds=standard.indexing_failure_recording_seconds,
+        cleanup_reserve_seconds=standard.indexing_cleanup_reserve_seconds,
+        job_timeout_seconds=standard.indexing_job_timeout_seconds,
+    )
+
+    assert payloads.reached.is_set()
     assert await result_of(ingestion_redis, item_id) == "indexed"
     assert (await load(pipeline.sessions, item_id)).status == ItemStatus.DONE
     # Each of the two runs waited a deadline and a recording allowance for the row.
