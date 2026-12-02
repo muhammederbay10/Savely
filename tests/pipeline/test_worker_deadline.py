@@ -5,7 +5,9 @@ read, so a slow start-up uses it up too. Recording a failure then has its own
 allowance, and a clean-up reserve is kept free; arq's own limit is longer than
 all three. What a job can't write (the owner's row stays locked), the
 stuck-item sweeper repairs later from Postgres. The tests hold the owner's row
-lock from another connection, as "delete my data" does.
+lock from another connection, as "delete my data" does, and release it at a
+point they choose (a run starting, a worker stopping), never after a fixed
+time, so how fast the machine is changes only how long a test takes.
 
 These tests need Postgres with PostGIS and pgvector (`TEST_DATABASE_ADMIN_URL`)
 and Redis (`TEST_REDIS_URL`).
@@ -14,15 +16,15 @@ and Redis (`TEST_REDIS_URL`).
 import asyncio
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
 import pytest
 from arq.connections import ArqRedis
 from arq.jobs import Job
-from sqlalchemy import func, update
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import URL, func, update
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.adapters.base import CaptureEvent
 from app.config.base import Settings
@@ -33,7 +35,7 @@ from app.models.errors import ModelUnavailableError
 from app.models.fakes import FakeGenerator
 from app.pipeline.indexer import ItemIndexer
 from app.pipeline.worker import WorkerResources, build_worker
-from tests.pipeline.conftest import hold_owner_lock
+from tests.pipeline.conftest import OwnerLock, hold_owner_lock
 from tests.pipeline.harness import IdleSweeper, MemoryPayloads, Pipeline, add_item, add_user, load
 from tests.pipeline.support import (
     capture_event,
@@ -42,6 +44,21 @@ from tests.pipeline.support import (
     structured_reply,
     transcript,
 )
+
+
+@pytest.fixture
+async def committed_engine(migrated_database_url: URL) -> AsyncIterator[AsyncEngine]:
+    """The committed pipeline's engine, with a connection pool as the app's has.
+
+    A run opens a short transaction for its start and for every step. With a
+    new connection for each, as the shared fixture makes, a run that nothing
+    holds up used half or more of a 0.4 s budget (SAV-60).
+    """
+    engine = create_async_engine(migrated_database_url)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture
@@ -158,6 +175,22 @@ async def index_with_lock(
     return item_id, await result_of(redis, item_id)
 
 
+class UnlockingPayloads:
+    """Releases the owner's lock as the given run starts, before its payload is read."""
+
+    def __init__(self, inner: MemoryPayloads, lock: OwnerLock, *, on_read: int) -> None:
+        self.inner = inner
+        self.lock = lock
+        self.on_read = on_read
+        self.reads = 0
+
+    async def capture(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> CaptureEvent | None:
+        self.reads += 1
+        if self.reads == self.on_read:
+            await self.lock.release()
+        return await self.inner.capture(user_id, saved_item_id)
+
+
 async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_it(
     pipeline: Pipeline,
     committed_engine: AsyncEngine,
@@ -165,24 +198,40 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
     ingestion_redis: ArqRedis,
     job_queue: ArqJobQueue,
 ) -> None:
-    # The lock outlasts arq's limit. Each run gives up at its deadline and runs
-    # again, until the lock is gone and a run gets through.
-    item_id, result = await index_with_lock(
-        pipeline,
-        committed_engine,
-        settings,
-        ingestion_redis,
-        job_queue,
-        lock_seconds=2.0,
-        run_deadline_seconds=0.4,
-        recording_seconds=0.3,
-        cleanup_reserve_seconds=0.2,
-        job_timeout_seconds=1.0,
-        max_tries=12,
-    )
+    # Two runs wait for the owner's row, each gives up at its deadline and runs
+    # again; between them the lock outlasts arq's limit. The third run starts
+    # after the lock is gone, so it has its whole budget, and gets through.
+    user_id = await add_user(pipeline.sessions)
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    lock = OwnerLock(committed_engine, user_id)
+    await lock.hold()
+    payloads = UnlockingPayloads(pipeline.payloads, lock, on_read=3)
+    await queue_index_job(job_queue, user_id, item_id)
+    job_timeout_seconds = 1.0
 
-    assert result == "indexed"
+    try:
+        await run_burst_worker(
+            settings,
+            ingestion_redis,
+            pipeline.indexer(
+                payloads=payloads,
+                run_deadline_seconds=0.4,
+                failure_recording_seconds=0.3,
+                max_tries=12,
+            ),
+            max_tries=12,
+            run_deadline_seconds=0.4,
+            recording_seconds=0.3,
+            cleanup_reserve_seconds=0.2,
+            job_timeout_seconds=job_timeout_seconds,
+        )
+    finally:
+        await lock.release()
+
+    assert await result_of(ingestion_redis, item_id) == "indexed"
     assert (await load(pipeline.sessions, item_id)).status == ItemStatus.DONE
+    # Each of the two runs waited a deadline and a recording allowance for the row.
+    assert lock.held_seconds > job_timeout_seconds
 
 
 async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
@@ -230,12 +279,11 @@ async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
 class LockingTextModel:
     """The text model, but the owner's row gets locked while it answers with an outage."""
 
-    def __init__(self, inner: FakeGenerator, engine: AsyncEngine, lock_seconds: float) -> None:
+    def __init__(self, inner: FakeGenerator, engine: AsyncEngine) -> None:
         self.inner = inner
         self.engine = engine
-        self.lock_seconds = lock_seconds
         self.user_id: uuid.UUID | None = None
-        self.lock: asyncio.Task[None] | None = None
+        self.lock: OwnerLock | None = None
 
     @property
     def requests(self) -> list[GenerationRequest]:
@@ -243,11 +291,8 @@ class LockingTextModel:
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
         if self.lock is None and self.user_id is not None:
-            locked = asyncio.Event()
-            self.lock = asyncio.create_task(
-                hold_owner_lock(self.engine, self.user_id, self.lock_seconds, locked)
-            )
-            await locked.wait()
+            self.lock = OwnerLock(self.engine, self.user_id)
+            await self.lock.hold()
         return await self.inner.generate(request)
 
 
@@ -260,9 +305,10 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # The item's only try fails at extract, and the owner's row is locked from
-    # then on, so the job can't write `failed`. It gives up in time and ends.
+    # then until the worker stops, so the job can't write `failed`. It gives up
+    # in time and ends.
     outage = ModelUnavailableError("synthetic outage", operation="generate", model="fake/text")
-    text_model = LockingTextModel(FakeGenerator([outage]), committed_engine, lock_seconds=3.0)
+    text_model = LockingTextModel(FakeGenerator([outage]), committed_engine)
     pipeline.text_model = text_model  # type: ignore[assignment]
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
@@ -270,26 +316,29 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
     await queue_index_job(job_queue, user_id, item_id)
     caplog.set_level("INFO", logger="app.pipeline")
 
-    elapsed = await run_burst_worker(
-        settings,
-        ingestion_redis,
-        pipeline.indexer(run_deadline_seconds=1.5, failure_recording_seconds=0.3, max_tries=1),
-        max_tries=1,
-        run_deadline_seconds=1.5,
-        recording_seconds=0.3,
-        cleanup_reserve_seconds=0.5,
-        job_timeout_seconds=3.0,
-    )
+    try:
+        elapsed = await run_burst_worker(
+            settings,
+            ingestion_redis,
+            pipeline.indexer(run_deadline_seconds=1.5, failure_recording_seconds=0.3, max_tries=1),
+            max_tries=1,
+            run_deadline_seconds=1.5,
+            recording_seconds=0.3,
+            cleanup_reserve_seconds=0.5,
+            job_timeout_seconds=3.0,
+        )
+    finally:
+        if text_model.lock is not None:
+            await text_model.lock.release()
 
     assert await result_of(ingestion_redis, item_id) == "failed"
-    # The job ended itself, while the owner's row was still locked.
+    # The job ended itself, before arq's limit, while the owner's row was locked.
     assert elapsed < 3.0
     assert any(record.message == "indexing_failure_not_recorded" for record in caplog.records)
     stranded = await load(pipeline.sessions, item_id)
     assert (stranded.status, stranded.indexing_attempts) == (ItemStatus.ENRICHING, 1)
 
     assert text_model.lock is not None
-    await text_model.lock
     await age(pipeline, item_id, timedelta(hours=1))
     report = await pipeline.sweeper(job_queue, max_tries=1).sweep()
 
@@ -304,24 +353,18 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
 class LockingPayloads:
     """On the given read, has another connection lock the owner's row before going on."""
 
-    def __init__(
-        self, inner: MemoryPayloads, engine: AsyncEngine, *, on_read: int, lock_seconds: float
-    ) -> None:
+    def __init__(self, inner: MemoryPayloads, engine: AsyncEngine, *, on_read: int) -> None:
         self.inner = inner
         self.engine = engine
         self.on_read = on_read
-        self.lock_seconds = lock_seconds
         self.reads = 0
-        self.lock: asyncio.Task[None] | None = None
+        self.lock: OwnerLock | None = None
 
     async def capture(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> CaptureEvent | None:
         self.reads += 1
         if self.reads == self.on_read:
-            locked = asyncio.Event()
-            self.lock = asyncio.create_task(
-                hold_owner_lock(self.engine, user_id, self.lock_seconds, locked)
-            )
-            await locked.wait()
+            self.lock = OwnerLock(self.engine, user_id)
+            await self.lock.hold()
         return await self.inner.capture(user_id, saved_item_id)
 
 
@@ -332,8 +375,9 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     ingestion_redis: ArqRedis,
     job_queue: ArqJobQueue,
 ) -> None:
-    # Try 1 fails at extract. Try 2 can't even start (the owner's row is locked),
-    # so arq runs out of tries with the item still enriching and a try left.
+    # Try 1 fails at extract. Try 2 can't even start (the owner's row is locked
+    # until the worker stops), so arq runs out of tries with the item still
+    # enriching and a try left.
     outage = ModelUnavailableError("synthetic outage", operation="generate", model="fake/text")
     pipeline.script(
         transcripts=[transcript("synthetic speech")],
@@ -341,7 +385,7 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     )
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
-    payloads = LockingPayloads(pipeline.payloads, committed_engine, on_read=2, lock_seconds=1.5)
+    payloads = LockingPayloads(pipeline.payloads, committed_engine, on_read=2)
     budget: dict[str, Any] = {
         "max_tries": 2,
         "run_deadline_seconds": 0.4,
@@ -351,19 +395,25 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     }
     await queue_index_job(job_queue, user_id, item_id)
 
-    await run_burst_worker(
-        settings,
-        ingestion_redis,
-        pipeline.indexer(
-            payloads=payloads, run_deadline_seconds=0.4, failure_recording_seconds=0.3, max_tries=2
-        ),
-        **budget,
-    )
+    try:
+        await run_burst_worker(
+            settings,
+            ingestion_redis,
+            pipeline.indexer(
+                payloads=payloads,
+                run_deadline_seconds=0.4,
+                failure_recording_seconds=0.3,
+                max_tries=2,
+            ),
+            **budget,
+        )
+    finally:
+        if payloads.lock is not None:
+            await payloads.lock.release()
 
     stranded = await load(pipeline.sessions, item_id)
     assert (stranded.status, stranded.indexing_attempts) == (ItemStatus.ENRICHING, 1)
     assert payloads.lock is not None
-    await payloads.lock
     await age(pipeline, item_id, timedelta(hours=1))
     report = await pipeline.sweeper(job_queue, max_tries=2).sweep()
     assert report.requeued == 1

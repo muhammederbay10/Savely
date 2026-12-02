@@ -6,6 +6,7 @@ the test created afterwards.
 """
 
 import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -81,3 +82,46 @@ async def hold_owner_lock(
         await connection.execute(select(User.id).where(User.id == user_id).with_for_update())
         locked.set()
         await asyncio.sleep(seconds)
+
+
+class OwnerLock:
+    """The user's row, locked from another connection until the test releases it.
+
+    Unlike `hold_owner_lock`, the lock ends at a point the test chooses (a run
+    starting, a worker stopping), not after a fixed time that a slow machine
+    can reach earlier or later in a run.
+
+    Attributes:
+        held_seconds: How long the row was locked, once released.
+    """
+
+    def __init__(self, engine: AsyncEngine, user_id: uuid.UUID) -> None:
+        self._engine = engine
+        self._user_id = user_id
+        self._release = asyncio.Event()
+        self._holder: asyncio.Task[None] | None = None
+        self._locked_at = 0.0
+        self.held_seconds = 0.0
+
+    async def hold(self) -> None:
+        """Lock the row, and return once it is locked."""
+        locked = asyncio.Event()
+        self._holder = asyncio.create_task(self._hold(locked))
+        await locked.wait()
+        self._locked_at = time.monotonic()
+
+    async def release(self) -> None:
+        """End the lock's transaction, and return once it has ended; later calls do nothing."""
+        if self._holder is None or self._release.is_set():
+            return
+        self._release.set()
+        await self._holder
+        self.held_seconds = time.monotonic() - self._locked_at
+
+    async def _hold(self, locked: asyncio.Event) -> None:
+        async with self._engine.connect() as connection, connection.begin():
+            await connection.execute(
+                select(User.id).where(User.id == self._user_id).with_for_update()
+            )
+            locked.set()
+            await self._release.wait()
