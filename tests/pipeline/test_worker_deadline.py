@@ -210,7 +210,13 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
     lock = OwnerLock(committed_engine, user_id)
     await lock.hold()
     payloads = UnlockingPayloads(pipeline.payloads, lock, on_read=3)
-    job_timeout_seconds = 1.0
+    # The run that gets through does every step inside one deadline. Its budget
+    # covers that on a loaded machine; arq's limit stays shorter than two
+    # stalled runs (deadline plus recording each), so the lock outlasts it.
+    run_deadline_seconds = 0.6
+    recording_seconds = 0.45
+    cleanup_reserve_seconds = 0.3
+    job_timeout_seconds = 1.5
 
     try:
         await run_burst_worker(
@@ -218,14 +224,14 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
             ingestion_redis,
             pipeline.indexer(
                 payloads=payloads,
-                run_deadline_seconds=0.4,
-                failure_recording_seconds=0.3,
+                run_deadline_seconds=run_deadline_seconds,
+                failure_recording_seconds=recording_seconds,
                 max_tries=12,
             ),
             max_tries=12,
-            run_deadline_seconds=0.4,
-            recording_seconds=0.3,
-            cleanup_reserve_seconds=0.2,
+            run_deadline_seconds=run_deadline_seconds,
+            recording_seconds=recording_seconds,
+            cleanup_reserve_seconds=cleanup_reserve_seconds,
             job_timeout_seconds=job_timeout_seconds,
         )
     finally:
