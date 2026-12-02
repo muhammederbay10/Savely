@@ -66,7 +66,10 @@ turn at once with the "done" message prepared with the question: no model call
 or other tool runs after the erasure.
 
 **Area answers (SAV-42).** When a turn searched an area, `item_ids` may
-only hold items a search found in that area (`ToolOutcome.area_matches`).
+only hold items a search found in an asked area (`ToolOutcome.area_matches`).
+The asked areas are those of the first step that searched one, so "Kadıköy
+or Moda" searched together counts both, while a later search of another area
+("İstanbul" after "Kadıköy") is a wider search: its results are not matches.
 Other saves the model wants to offer, such as those of a wider search, go in
 `extra_item_ids`, and the reply says they are not in the area. Extras are
 shown after the matches, within the cap, and never kept for "show more".
@@ -114,6 +117,7 @@ from app.agent.replies.answers import AnswerMessages, ResultCard
 from app.agent.replies.deletion import DeletionWording
 from app.agent.replies.messenger import MAX_QUICK_REPLY_TITLE_CHARACTERS, MAX_TEXT_BYTES
 from app.agent.tools import (
+    AreaMatches,
     AvailabilityGap,
     DeletionCompletion,
     DeletionConfirmation,
@@ -464,7 +468,9 @@ class _Turn:
     searches: list[SearchUsed] = field(default_factory=list)
     # Each of this turn's searches' results, in call order, each in its own order.
     search_results: list[tuple[uuid.UUID, ...]] = field(default_factory=list)
-    # The same for this turn's searches with an area filter, their results in the area only.
+    # The areas the user asked about: those of the first step that searched one.
+    asked_areas: frozenset[str] | None = None
+    # Like `search_results`, for the searches of an asked area, their results in it only.
     area_search_results: list[tuple[uuid.UUID, ...]] = field(default_factory=list)
     notices: set[Notice] = field(default_factory=set)
     availability_gaps: dict[tuple[uuid.UUID, str], AvailabilityGap] = field(default_factory=dict)
@@ -686,6 +692,7 @@ class ResponseAgent:
     ) -> tuple[list[Message], DeletionCompletion | None]:
         """Run the reply's tool calls in order; stop at once if one deleted the user."""
         messages = [Message(role="assistant", content=result.text, tool_calls=result.tool_calls)]
+        area_searches: list[AreaMatches] = []
         for tool_call in result.tool_calls:
             outcome = await state.tools.call(tool_call)
             if outcome.completion is not None:
@@ -699,10 +706,11 @@ class ResponseAgent:
                 state.searches.append(outcome.search)
                 state.search_results.append(outcome.offered_item_ids)
             if outcome.area_matches is not None:
-                state.area_search_results.append(outcome.area_matches)
+                area_searches.append(outcome.area_matches)
             messages.append(
                 Message(role="tool", content=outcome.as_json(), tool_call_id=tool_call.id)
             )
+        _keep_asked_area_results(state, area_searches)
         return messages, None
 
     async def _rejection(self, final: _FinalAnswer | None, state: _Turn) -> _Rejection | None:
@@ -902,9 +910,24 @@ def _unshown(turn: AgentTurn) -> tuple[uuid.UUID, ...]:
     return tuple(turn.working_set[shown:])
 
 
+def _keep_asked_area_results(state: _Turn, area_searches: Sequence[AreaMatches]) -> None:
+    """Keep one step's area searches that searched an asked area.
+
+    The first step that searched an area names the asked areas. A later search
+    of another area is the model widening it, so its results are never matches.
+    """
+    if not area_searches:
+        return
+    if state.asked_areas is None:
+        state.asked_areas = frozenset(search.area for search in area_searches)
+    state.area_search_results.extend(
+        search.item_ids for search in area_searches if search.area in state.asked_areas
+    )
+
+
 def _outside_area(item_ids: Sequence[uuid.UUID], state: _Turn) -> list[uuid.UUID]:
     """Return the listed items no search found in the area, when the turn searched one."""
-    if not state.area_search_results:
+    if state.asked_areas is None:
         return []
     in_area = {item_id for results in state.area_search_results for item_id in results}
     return [item_id for item_id in item_ids if item_id not in in_area]
@@ -917,10 +940,11 @@ def _more_item_ids(
 
     First the matches the answer listed beyond the cap, then the results it did
     not show: those of the searches the answer presents, judged by every match
-    it listed, beyond the cap too (`_presented_results`); or, when the answer
-    continues the last results without a new search, the last results not
+    it listed, beyond the cap too (`_presented_results`); or, when the turn ran
+    no search and the answer continues the last results, the last results not
     shown yet. After an area search, only results in the area count, so
-    extras and wider searches never come back as more matches.
+    extras, wider searches and the last results never come back as more
+    matches.
     """
     if not shown:
         return ()
@@ -929,7 +953,8 @@ def _more_item_ids(
     beyond_cap_ids = [item_id for item_id in match_ids if item_id not in shown_ids]
     searched = state.area_search_results or state.search_results
     pool: Sequence[uuid.UUID] = _presented_results(match_ids, searched)
-    if not pool and set(shown_ids) <= set(state.previous_unshown):
+    continues_last_results = bool(match_ids) and set(match_ids) <= set(state.previous_unshown)
+    if not pool and not state.searches and continues_last_results:
         pool = state.previous_unshown
     candidates = beyond_cap_ids + list(pool)
     return tuple(item_id for item_id in dict.fromkeys(candidates) if item_id not in shown_ids)

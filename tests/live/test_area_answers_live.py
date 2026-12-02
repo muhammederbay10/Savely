@@ -9,10 +9,11 @@ area, one with no area saved and one in the wider city only.
 
 Each run must answer (no step-limit error) and show the saves in the area
 first, before any other save. The intro is the model's own words in the
-user's language and can't be checked by code: every run logs an `area_case`
-line with the intro, each shown save's area and how often the answer was
-sent back for listing a save outside the area (`outside_area_rejections`). A
-person reads those lines against the expected grouping in `CASES`.
+user's language and can't be checked by code: every run, passing or not,
+prints one `area_case` line of JSON with the asked area, the intro, each
+shown save's area in the order sent, and how often the answer was sent back
+for listing a save outside the area (`outside_area_rejections`). A person
+reads those lines against the expected grouping in `CASES`.
 
 What is real: the text model (the response agent) and the decision model
 (search's filter normalization), from the same settings as production. What
@@ -35,11 +36,12 @@ SHA under review:
 A run is 9 agent turns and costs a few cents.
 """
 
+import json
 import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -80,8 +82,9 @@ class AreaCase:
     Attributes:
         language: The question's language.
         question: What the user writes.
-        in_area: The hint of the save in the asked area, or `None` when no
-            save is in it: then the intro must say so plainly.
+        area: The area asked about, as the user wrote it.
+        saved_in_area: Whether one save is in the area. Without one, the
+            intro must say plainly that none is.
         other_hints: The hints of the user's other places; `None` is a save
             with no area. They may only be shown after the saves in the area,
             and the intro must say they are not in it.
@@ -89,15 +92,52 @@ class AreaCase:
 
     language: str
     question: str
-    in_area: str | None
+    area: str
+    saved_in_area: bool
     other_hints: tuple[str | None, ...]
 
 
 CASES = [
-    AreaCase("en", "places in Kadıköy", "Kadıköy", (None, "İstanbul")),
-    AreaCase("es", "restaurantes que guardé en Brooklyn", "Brooklyn", (None, "New York")),
-    AreaCase("tr", "Moda'da kaydettiğim kafeler", None, (None, "İstanbul", "Beşiktaş")),
+    AreaCase("en", "places in Kadıköy", "Kadıköy", True, (None, "İstanbul")),
+    AreaCase("es", "restaurantes que guardé en Brooklyn", "Brooklyn", True, (None, "New York")),
+    AreaCase("tr", "Moda'da kaydettiğim kafeler", "Moda", False, (None, "İstanbul", "Beşiktaş")),
 ]
+
+
+@dataclass(frozen=True)
+class AreaCaseResult:
+    """What a person checks for one run: the wording and the grouping.
+
+    Attributes:
+        case: The case's language and question.
+        run: The run's number.
+        asked_area: The area asked about.
+        answered_in: The answer's language tag.
+        intro: The model's reply and notice, as sent.
+        shown_areas: Each shown save's area hint, in the order sent; `None`
+            is a save with no area saved.
+        outside_area_rejections: How often the answer was sent back for
+            listing a save outside the asked area as a match.
+        model_calls: The turn's text-model calls.
+    """
+
+    case: str
+    run: int
+    asked_area: str
+    answered_in: str
+    intro: str
+    shown_areas: tuple[str | None, ...]
+    outside_area_rejections: int
+    model_calls: int
+
+    def line(self) -> str:
+        """Return the line to log: `area_case` and every field as JSON, in the message itself.
+
+        Logging `extra` fields alone would hide them: pytest's log format
+        prints only the message.
+        """
+        fields = {"prompts": AGENT_PROMPTS.version, **asdict(self)}
+        return f"area_case {json.dumps(fields, ensure_ascii=False)}"
 
 
 @dataclass
@@ -134,7 +174,7 @@ async def _seed(
     sessions: async_sessionmaker[AsyncSession], case: AreaCase
 ) -> tuple[uuid.UUID, dict[uuid.UUID, str | None]]:
     """Seed one user's places for a case; return the user and each item's hint."""
-    hints = ([case.in_area] if case.in_area is not None else []) + list(case.other_hints)
+    hints = ([case.area] if case.saved_in_area else []) + list(case.other_hints)
     async with sessions() as session, session.begin():
         user = User(display_name="Live Area Asker", country="TR")
         session.add(user)
@@ -198,23 +238,21 @@ async def test_an_area_answer_shows_the_saves_in_the_area_first(
     answer = await agent.answer(AgentTurn(user_id=user_id, country="TR", text=case.question))
 
     shown = [seeded[card.item_id] for card in answer.messages.results]
-    logger.info(
-        "area_case",
-        extra={
-            "case": f"{case.language}-{case.question}",
-            "run": run,
-            "prompts": AGENT_PROMPTS.version,
-            "answered_in": answer.language,
-            "intro": answer.messages.intro,
-            "shown_areas": shown,
-            "outside_area_rejections": recorder.outside_area_rejections,
-            "model_calls": len(recorder.requests),
-        },
+    result = AreaCaseResult(
+        case=f"{case.language}-{case.question}",
+        run=run,
+        asked_area=case.area,
+        answered_in=answer.language,
+        intro=answer.messages.intro,
+        shown_areas=tuple(shown),
+        outside_area_rejections=recorder.outside_area_rejections,
+        model_calls=len(recorder.requests),
     )
+    logger.info("%s", result.line())
     outcome = f"run={run} shown_areas={shown} intro={answer.messages.intro!r}"
-    if case.in_area is not None:
-        assert case.in_area in shown, f"the save in the area was not shown: {outcome}"
+    if case.saved_in_area:
+        assert case.area in shown, f"the save in the area was not shown: {outcome}"
         first_other = next(
-            (index for index, hint in enumerate(shown) if hint != case.in_area), len(shown)
+            (index for index, hint in enumerate(shown) if hint != case.area), len(shown)
         )
-        assert case.in_area not in shown[first_other:], f"an extra came first: {outcome}"
+        assert case.area not in shown[first_other:], f"an extra came first: {outcome}"

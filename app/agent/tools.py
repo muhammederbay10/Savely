@@ -49,9 +49,9 @@ follow-up such as "only the cheap ones" can repeat them with one more.
 
 **Each result says where it is**: its linked place's narrowest address level,
 or, with no linked place, the area hints of what the post said. A search with
-an area filter also says which results are `in_area`, and reports them
-(`ToolOutcome.area_matches`), so the answer can present only those as being
-in the area the user asked about (SAV-42).
+an area filter also says which results are `in_area`, and reports the area
+with them (`ToolOutcome.area_matches`), so the answer can present only those
+as being in the area the user asked about (SAV-42).
 
 **Arguments are checked** against each tool's schema, and search filters
 against the content type's declared filters (`plan_search`). A wrong argument
@@ -247,6 +247,20 @@ class ToolContext:
 
 
 @dataclass(frozen=True)
+class AreaMatches:
+    """The area one search asked for, and the results it offered in that area.
+
+    Attributes:
+        area: The area, normalized: one value for all its spellings in the
+            user's saves, so two searches of the same area compare equal.
+        item_ids: The offered results in that area, best first.
+    """
+
+    area: str
+    item_ids: tuple[uuid.UUID, ...]
+
+
+@dataclass(frozen=True)
 class ToolOutcome:
     """What one tool call returned.
 
@@ -260,8 +274,8 @@ class ToolOutcome:
             written by the model in its `deletion` object, instead of its reply.
         completion: Set when the user's data was deleted; the turn ends with it.
         search: The search this call ran, when it was one and it ran.
-        area_matches: The offered items in the area the search asked for,
-            best first; `None` when the call was no search with an area filter.
+        area_matches: The area the search asked for and the offered items in
+            it; `None` when the call was no search with an area filter.
     """
 
     content: Mapping[str, object] = field(repr=False)
@@ -271,7 +285,7 @@ class ToolOutcome:
     asks_deletion_confirmation: bool = False
     completion: DeletionCompletion | None = None
     search: SearchUsed | None = None
-    area_matches: tuple[uuid.UUID, ...] | None = None
+    area_matches: AreaMatches | None = None
 
     def as_json(self) -> str:
         """Return the content as the JSON text the model reads."""
@@ -761,8 +775,11 @@ class UserTools:
         }
         area_matches = (
             None
-            if result.in_area is None
-            else tuple(card.item_id for card in cards if card.item_id in result.in_area)
+            if result.area is None or result.in_area is None
+            else AreaMatches(
+                area=result.area,
+                item_ids=tuple(card.item_id for card in cards if card.item_id in result.in_area),
+            )
         )
         return ToolOutcome(
             content=content,

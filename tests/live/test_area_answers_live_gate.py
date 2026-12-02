@@ -111,8 +111,8 @@ def test_without_ci_the_same_settings_pass_the_gate(
 
 
 def test_the_cases_cover_a_match_a_zero_match_and_several_languages() -> None:
-    assert any(case.in_area is not None for case in CASES)
-    assert any(case.in_area is None for case in CASES)
+    assert any(case.saved_in_area for case in CASES)
+    assert any(not case.saved_in_area for case in CASES)
     assert len({case.language for case in CASES}) >= MIN_LANGUAGES
     assert any(case.language != "en" for case in CASES)
 

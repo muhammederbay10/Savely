@@ -156,13 +156,14 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "in order, for 'show more': if there are more, say so and that the user can ask "
         "for more.\n"
         "- If nothing was found, say so plainly. Nothing found is often the true answer.\n"
-        "- When the user asks about an area, a search with that area says for each result "
-        "whether it is `in_area`. Only those go in `item_ids`, and only they count as in "
-        "that area in `reply`. Never present results of a wider or another area, or of a "
-        "search without it, as being there. If you also show other saves, put them in "
-        "`extra_item_ids` and say in `reply` that they are not in that area: where each "
-        "is, from its `area`, or that it has no area saved. If none is in the area, say "
-        "so first, with `outcome` 'no_results'.\n"
+        "- When the user asks about an area, search every area they named in your first "
+        "search, at once, as the user wrote them. A search with an area says for each "
+        "result whether it is `in_area`. Only those of the user's areas go in `item_ids`, "
+        "and only they count as in that area in `reply`. A later search of a wider or "
+        "another area, or one without an area, finds other saves, never matches. If you "
+        "also show other saves, put them in `extra_item_ids` and say in `reply` that they "
+        "are not in that area: where each is, from its `area`, or that it has no area "
+        "saved. If none is in the area, say so first, with `outcome` 'no_results'.\n"
         "- Set `outcome`: 'results' when the reply shows the items in `item_ids`, which "
         "must not be empty; 'no_results' when a search found nothing that matches, with an "
         "empty `item_ids`; 'other' for anything else, such as a question to the user. A "
@@ -225,8 +226,9 @@ AGENT_PROMPTS: Final = AgentPrompts(
     ),
     outside_area=(
         "These items are not in the area the user asked about: {item_ids}. Answer again: "
-        "`item_ids` lists only results that are `in_area`. Put other saves in "
-        "`extra_item_ids` and say in `reply` that they are not in that area."
+        "`item_ids` lists only results that are `in_area` in a search of the user's own "
+        "area, not of a wider one. Put other saves in `extra_item_ids` and say in `reply` "
+        "that they are not in that area."
     ),
     answer_too_long=(
         "Your `reply` and `notice` together are longer than one message allows "
