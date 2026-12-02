@@ -104,24 +104,47 @@ class OwnerLock:
         self.held_seconds = 0.0
 
     async def hold(self) -> None:
-        """Lock the row, and return once it is locked."""
-        locked = asyncio.Event()
-        self._holder = asyncio.create_task(self._hold(locked))
-        await locked.wait()
+        """Lock the row, and return once it is locked.
+
+        Raises:
+            Exception: Whatever connecting or locking raised; the connection
+                is closed again first.
+            asyncio.CancelledError: If the caller is cancelled while waiting;
+                the attempt is stopped and its connection closed first.
+        """
+        locked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        holder = asyncio.create_task(self._hold(locked))
+        try:
+            await locked
+        except BaseException:
+            # Awaiting `holder` would raise its error a second time; wait for it to end.
+            holder.cancel()
+            await asyncio.wait({holder})
+            raise
+        self._holder = holder
         self._locked_at = time.monotonic()
 
     async def release(self) -> None:
-        """End the lock's transaction, and return once it has ended; later calls do nothing."""
+        """End the lock's transaction, and return once it has ended.
+
+        Does nothing if the row was never locked, or was already released.
+        """
         if self._holder is None or self._release.is_set():
             return
         self._release.set()
         await self._holder
         self.held_seconds = time.monotonic() - self._locked_at
 
-    async def _hold(self, locked: asyncio.Event) -> None:
-        async with self._engine.connect() as connection, connection.begin():
-            await connection.execute(
-                select(User.id).where(User.id == self._user_id).with_for_update()
-            )
-            locked.set()
-            await self._release.wait()
+    async def _hold(self, locked: asyncio.Future[None]) -> None:
+        try:
+            async with self._engine.connect() as connection, connection.begin():
+                await connection.execute(
+                    select(User.id).where(User.id == self._user_id).with_for_update()
+                )
+                locked.set_result(None)
+                await self._release.wait()
+        except Exception as error:
+            # Before the row is locked, `hold()` waits on `locked`: hand it the error.
+            if locked.done():
+                raise
+            locked.set_exception(error)
