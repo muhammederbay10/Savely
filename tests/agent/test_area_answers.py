@@ -622,6 +622,20 @@ def _retriever_that_times_out(
     )
 
 
+def _slow_first_strict_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the first strict query outlast the budget; later searches answer at once."""
+    find_strict = HybridRetriever._find_strict
+    slowed: list[bool] = []
+
+    async def slow_first(self: HybridRetriever, *args: object) -> object:
+        if not slowed:
+            slowed.append(True)
+            await asyncio.sleep(SLOW_SECONDS)
+        return await find_strict(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(HybridRetriever, "_find_strict", slow_first)
+
+
 def _found_by(saves: AreaSaves, wider: dict[str, object]) -> list[uuid.UUID]:
     """What the later search returns: every place, or only the city's."""
     if wider is CITY_SEARCH:
@@ -712,17 +726,7 @@ async def test_an_area_search_timed_out_before_strict_retrieval_still_bounds_the
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     retriever = _retriever_that_times_out()
-    find_strict = HybridRetriever._find_strict
-    slowed: list[bool] = []
-
-    async def slow_first_strict_query(self: HybridRetriever, *args: object) -> object:
-        # Only the area search is slow; the wider search afterwards answers at once.
-        if not slowed:
-            slowed.append(True)
-            await asyncio.sleep(SLOW_SECONDS)
-        return await find_strict(self, *args)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(HybridRetriever, "_find_strict", slow_first_strict_query)
+    _slow_first_strict_query(monkeypatch)
     found = _found_by(area_saves, wider)
     under_test = build_agent(
         session_factory,
@@ -755,5 +759,45 @@ async def test_the_same_area_searched_again_after_a_timeout_still_gives_matches(
 
     answer = await under_test.agent.answer(_turn(area_saves, "restaurants in Kadıköy"))
 
+    assert [card.item_id for card in answer.messages.results] == [area_saves.in_area.id]
+    assert len(under_test.generator.requests) == 3
+
+
+async def test_a_retry_in_the_normalized_spelling_after_a_strict_timeout_gives_matches(
+    session_factory: async_sessionmaker[AsyncSession],
+    area_saves: AreaSaves,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review 01a235fe: "kadikoy" normalized to "Kadıköy" before the strict query timed
+    out, so the retry for "Kadıköy" searches the same area and its save is a match."""
+    retriever = _retriever_that_times_out(
+        classifier=PickingClassifier(picks={("area", "kadikoy"): KADIKOY})
+    )
+    _slow_first_strict_query(monkeypatch)
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls((SEARCH_ITEMS_TOOL, {"type": "place", "filters": {"area": "kadikoy"}})),
+            tool_calls((SEARCH_ITEMS_TOOL, AREA_SEARCH)),
+            _answer(
+                "1 place in Kadıköy.",
+                [area_saves.in_area.id],
+                outcome=AnswerOutcome.RESULTS,
+                notice=INCOMPLETE,
+            ),
+        ],
+        retriever=retriever,
+    )
+
+    answer = await under_test.agent.answer(_turn(area_saves, "places in kadikoy"))
+
+    first, retry = tool_results(under_test.generator.requests[2])
+    assert first["notices"] == [Notice.MAY_BE_INCOMPLETE]
+    assert first["matched_wording"] == [{"wrote": "kadikoy", "matched": KADIKOY}]
+    retry_results = retry["results"]
+    assert isinstance(retry_results, list)
+    assert [(r["item_id"], r["in_area"]) for r in retry_results] == [
+        (str(area_saves.in_area.id), True)
+    ]
     assert [card.item_id for card in answer.messages.results] == [area_saves.in_area.id]
     assert len(under_test.generator.requests) == 3
