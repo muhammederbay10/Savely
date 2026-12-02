@@ -27,7 +27,13 @@ from app.agent.search.retrieval import HybridRetriever
 from app.agent.tools import SEARCH_ITEMS_TOOL, Notice
 from app.db.models import Entity, ItemEntity, ItemStatus, SavedItem, User
 from app.db.types import GeoPoint
-from app.models.base import GenerationRequest, GenerationResult
+from app.models.base import (
+    ContentPart,
+    DecisionResult,
+    GenerationRequest,
+    GenerationResult,
+    Question,
+)
 from tests.agent.agent_support import (
     AgentUnderTest,
     build_agent,
@@ -38,6 +44,7 @@ from tests.agent.agent_support import (
 from tests.agent.retrieval_support import (
     NOW,
     MappedEmbedder,
+    PickingClassifier,
     build_retriever,
     place_fields,
     retrieval_settings,
@@ -593,8 +600,21 @@ INCOMPLETE = "Some results may be missing."
 CITY_SEARCH = {"type": "place", "filters": {"area": "İstanbul"}}
 
 
-def _retriever_that_times_out(embedder: MappedEmbedder | None = None) -> HybridRetriever:
+class SlowClassifier(PickingClassifier):
+    """The decision model, taking longer than the search's whole time budget."""
+
+    async def decide(
+        self, state: Sequence[ContentPart], questions: Sequence[Question]
+    ) -> DecisionResult:
+        await asyncio.sleep(SLOW_SECONDS)
+        return await super().decide(state, questions)
+
+
+def _retriever_that_times_out(
+    embedder: MappedEmbedder | None = None, classifier: PickingClassifier | None = None
+) -> HybridRetriever:
     return build_retriever(
+        classifier=classifier or PickingClassifier(),
         embedder=embedder or MappedEmbedder(),
         settings=retrieval_settings(
             search_min_results=MIN_RESULTS, search_time_budget_seconds=TIMEOUT_BUDGET_SECONDS
@@ -602,24 +622,30 @@ def _retriever_that_times_out(embedder: MappedEmbedder | None = None) -> HybridR
     )
 
 
-def _claims_both_then_extras(
-    saves: AreaSaves, first_search: dict[str, object], wider: dict[str, object]
+def _found_by(saves: AreaSaves, wider: dict[str, object]) -> list[uuid.UUID]:
+    """What the later search returns: every place, or only the city's."""
+    if wider is CITY_SEARCH:
+        return [saves.city_only.id]
+    return [saves.in_area.id, saves.city_only.id]
+
+
+def _claims_kadikoy_then_extras(
+    first_search: dict[str, object], wider: dict[str, object], found: Sequence[uuid.UUID]
 ) -> list[GenerationResult]:
-    in_area, city_only = saves.in_area.id, saves.city_only.id
     return [
         tool_calls((SEARCH_ITEMS_TOOL, first_search)),
         tool_calls((SEARCH_ITEMS_TOOL, wider)),
         # The retest's false grouping, after the area search timed out.
         _answer(
-            "2 places in Kadıköy.",
-            [in_area, city_only],
+            f"{len(found)} places in Kadıköy.",
+            found,
             outcome=AnswerOutcome.RESULTS,
             notice=INCOMPLETE,
         ),
         _answer(
-            "I couldn't confirm any place in Kadıköy in time. Two others:",
+            "I couldn't confirm any place in Kadıköy in time. Others:",
             [],
-            [in_area, city_only],
+            found,
             outcome=AnswerOutcome.NO_RESULTS,
             notice=INCOMPLETE,
         ),
@@ -627,19 +653,15 @@ def _claims_both_then_extras(
 
 
 async def _assert_the_false_grouping_was_refused(
-    under_test: AgentUnderTest, saves: AreaSaves, question: str
+    under_test: AgentUnderTest, saves: AreaSaves, question: str, found: Sequence[uuid.UUID]
 ) -> None:
     answer = await under_test.agent.answer(_turn(saves, question))
 
     requests = under_test.generator.requests
     timed_out = tool_results(requests[1])[0]
     assert (timed_out["found"], timed_out["notices"]) == (0, [Notice.MAY_BE_INCOMPLETE])
-    refusal = _outside_area(saves.in_area.id, saves.city_only.id)
-    assert refusal in _system_messages(requests[3])
-    assert [card.item_id for card in answer.messages.results] == [
-        saves.in_area.id,
-        saves.city_only.id,
-    ]
+    assert _outside_area(*found) in _system_messages(requests[3])
+    assert [card.item_id for card in answer.messages.results] == list(found)
     assert answer.more_item_ids == ()
 
 
@@ -650,13 +672,16 @@ async def test_an_area_search_timed_out_while_embedding_still_bounds_the_matches
     wider: dict[str, object],
 ) -> None:
     """The Reviewer's reproduction: the query text's embedding outlasts the budget."""
+    found = _found_by(area_saves, wider)
     under_test = build_agent(
         session_factory,
-        _claims_both_then_extras(area_saves, {**AREA_SEARCH, "text": "restaurants"}, wider),
+        _claims_kadikoy_then_extras({**AREA_SEARCH, "text": "restaurants"}, wider, found),
         retriever=_retriever_that_times_out(MappedEmbedder(delay_seconds=SLOW_SECONDS)),
     )
 
-    await _assert_the_false_grouping_was_refused(under_test, area_saves, "restaurants in Kadıköy")
+    await _assert_the_false_grouping_was_refused(
+        under_test, area_saves, "restaurants in Kadıköy", found
+    )
 
 
 @pytest.mark.parametrize("wider", [WIDER_SEARCH, CITY_SEARCH], ids=["unrestricted", "city"])
@@ -665,17 +690,18 @@ async def test_an_area_search_timed_out_before_normalization_still_bounds_the_ma
     area_saves: AreaSaves,
     wider: dict[str, object],
 ) -> None:
-    # "kadikoy" is no stored spelling, so normalization ranks the user's areas by
-    # meaning, and the slow embedder holds it past the budget.
+    # "kadikoy" is no stored spelling, so normalization asks the decision model,
+    # which answers after the budget has run out.
+    found = _found_by(area_saves, wider)
     under_test = build_agent(
         session_factory,
-        _claims_both_then_extras(
-            area_saves, {"type": "place", "filters": {"area": "kadikoy"}}, wider
+        _claims_kadikoy_then_extras(
+            {"type": "place", "filters": {"area": "kadikoy"}}, wider, found
         ),
-        retriever=_retriever_that_times_out(MappedEmbedder(delay_seconds=SLOW_SECONDS)),
+        retriever=_retriever_that_times_out(classifier=SlowClassifier()),
     )
 
-    await _assert_the_false_grouping_was_refused(under_test, area_saves, "places in kadikoy")
+    await _assert_the_false_grouping_was_refused(under_test, area_saves, "places in kadikoy", found)
 
 
 @pytest.mark.parametrize("wider", [WIDER_SEARCH, CITY_SEARCH], ids=["unrestricted", "city"])
@@ -697,10 +723,37 @@ async def test_an_area_search_timed_out_before_strict_retrieval_still_bounds_the
         return await find_strict(self, *args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(HybridRetriever, "_find_strict", slow_first_strict_query)
+    found = _found_by(area_saves, wider)
     under_test = build_agent(
         session_factory,
-        _claims_both_then_extras(area_saves, AREA_SEARCH, wider),
+        _claims_kadikoy_then_extras(AREA_SEARCH, wider, found),
         retriever=retriever,
     )
 
-    await _assert_the_false_grouping_was_refused(under_test, area_saves, "places in Kadıköy")
+    await _assert_the_false_grouping_was_refused(under_test, area_saves, "places in Kadıköy", found)
+
+
+async def test_the_same_area_searched_again_after_a_timeout_still_gives_matches(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves
+) -> None:
+    # The first search times out embedding its text; the second asks for the same
+    # area in another spelling, with no text, and finds the save in it.
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls((SEARCH_ITEMS_TOOL, {**AREA_SEARCH, "text": "restaurants"})),
+            tool_calls((SEARCH_ITEMS_TOOL, {"type": "place", "filters": {"area": "KADIKÖY"}})),
+            _answer(
+                "1 place in Kadıköy.",
+                [area_saves.in_area.id],
+                outcome=AnswerOutcome.RESULTS,
+                notice=INCOMPLETE,
+            ),
+        ],
+        retriever=_retriever_that_times_out(MappedEmbedder(delay_seconds=SLOW_SECONDS)),
+    )
+
+    answer = await under_test.agent.answer(_turn(area_saves, "restaurants in Kadıköy"))
+
+    assert [card.item_id for card in answer.messages.results] == [area_saves.in_area.id]
+    assert len(under_test.generator.requests) == 3
