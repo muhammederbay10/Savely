@@ -22,7 +22,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from arq.connections import ArqRedis
@@ -150,6 +150,60 @@ async def stop_worker(worker: Worker, running: asyncio.Task[None]) -> None:
         await running
 
 
+# The budget of a worker whose runs stall on the owner's row. A stalled run
+# gives up at its deadline, waits out its recording allowance for the row,
+# then closes its cancelled connection; the reserve covers that close, and
+# arq's limit covers all three.
+STALL_BUDGET: Final = {
+    "run_deadline_seconds": 0.4,
+    "recording_seconds": 0.3,
+    "cleanup_reserve_seconds": 0.3,
+    "job_timeout_seconds": 1.1,
+}
+
+
+def standard_budget() -> dict[str, float]:
+    """The standard test budget, for runs whose speed a test doesn't check."""
+    standard = pipeline_settings()
+    return {
+        "run_deadline_seconds": standard.indexing_run_deadline_seconds,
+        "recording_seconds": standard.indexing_failure_recording_seconds,
+        "cleanup_reserve_seconds": standard.indexing_cleanup_reserve_seconds,
+        "job_timeout_seconds": standard.indexing_job_timeout_seconds,
+    }
+
+
+def worker_for(
+    pipeline: Pipeline,
+    settings: Settings,
+    redis: ArqRedis,
+    budget: dict[str, float],
+    *,
+    arq_tries: int,
+    item_tries: int,
+    payloads: object | None = None,
+) -> Worker:
+    """Build a worker and its indexer on one budget; arq and the item count tries apart."""
+    indexer = pipeline.indexer(
+        payloads=payloads,
+        run_deadline_seconds=budget["run_deadline_seconds"],
+        failure_recording_seconds=budget["recording_seconds"],
+        max_tries=item_tries,
+    )
+    return burst_worker(settings, redis, indexer, max_tries=arq_tries, **budget)
+
+
+async def run_until_held(worker: Worker, payloads: "HoldingPayloads") -> None:
+    """Run the worker until a run reaches the held payload read, then stop it there."""
+    running = asyncio.create_task(worker.main())
+    reached = asyncio.create_task(payloads.reached.wait())
+    try:
+        await asyncio.wait({running, reached}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        reached.cancel()
+        await stop_worker(worker, running)
+
+
 async def queue_index_job(job_queue: ArqJobQueue, user_id: uuid.UUID, item_id: uuid.UUID) -> None:
     await job_queue.enqueue(
         INDEX_SAVED_ITEM_JOB,
@@ -188,10 +242,11 @@ async def index_with_lock(
 ) -> tuple[uuid.UUID, object]:
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    # Queued before the lock, so a queue that fails leaves no row locked.
+    await queue_index_job(job_queue, user_id, item_id)
     locked = asyncio.Event()
     lock = asyncio.create_task(hold_owner_lock(engine, user_id, lock_seconds, locked))
     await locked.wait()
-    await queue_index_job(job_queue, user_id, item_id)
     indexer = pipeline.indexer(
         run_deadline_seconds=run_deadline_seconds,
         failure_recording_seconds=recording_seconds,
@@ -249,49 +304,33 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
     lock = OwnerLock(committed_engine, user_id)
     await lock.hold()
     payloads = HoldingPayloads(pipeline.payloads, on_read=3)
-    job_timeout_seconds = 1.0
-    stalling = burst_worker(
-        settings,
-        ingestion_redis,
-        pipeline.indexer(
-            payloads=payloads, run_deadline_seconds=0.4, failure_recording_seconds=0.3, max_tries=12
-        ),
-        max_tries=12,
-        run_deadline_seconds=0.4,
-        recording_seconds=0.3,
-        cleanup_reserve_seconds=0.2,
-        job_timeout_seconds=job_timeout_seconds,
-    )
-    running = asyncio.create_task(stalling.main())
-    third_run = asyncio.create_task(payloads.reached.wait())
     try:
-        await asyncio.wait({running, third_run}, return_when=asyncio.FIRST_COMPLETED)
+        await run_until_held(
+            worker_for(
+                pipeline,
+                settings,
+                ingestion_redis,
+                STALL_BUDGET,
+                arq_tries=12,
+                item_tries=12,
+                payloads=payloads,
+            ),
+            payloads,
+        )
     finally:
-        third_run.cancel()
-        await stop_worker(stalling, running)
         await lock.release()
 
-    standard = pipeline_settings()
-    await run_burst_worker(
-        settings,
-        ingestion_redis,
-        pipeline.indexer(
-            run_deadline_seconds=standard.indexing_run_deadline_seconds,
-            failure_recording_seconds=standard.indexing_failure_recording_seconds,
-            max_tries=12,
-        ),
-        max_tries=12,
-        run_deadline_seconds=standard.indexing_run_deadline_seconds,
-        recording_seconds=standard.indexing_failure_recording_seconds,
-        cleanup_reserve_seconds=standard.indexing_cleanup_reserve_seconds,
-        job_timeout_seconds=standard.indexing_job_timeout_seconds,
-    )
+    await worker_for(
+        pipeline, settings, ingestion_redis, standard_budget(), arq_tries=12, item_tries=12
+    ).main()
 
     assert payloads.reached.is_set()
     assert await result_of(ingestion_redis, item_id) == "indexed"
-    assert (await load(pipeline.sessions, item_id)).status == ItemStatus.DONE
+    done = await load(pipeline.sessions, item_id)
+    # Only the run that indexed the item spent a try.
+    assert (done.status, done.indexing_attempts) == (ItemStatus.DONE, 1)
     # Each of the two runs waited a deadline and a recording allowance for the row.
-    assert lock.held_seconds > job_timeout_seconds
+    assert lock.held_seconds > STALL_BUDGET["job_timeout_seconds"]
 
 
 async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
@@ -410,24 +449,6 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
     assert len(text_model.requests) == 1
 
 
-class LockingPayloads:
-    """On the given read, has another connection lock the owner's row before going on."""
-
-    def __init__(self, inner: MemoryPayloads, engine: AsyncEngine, *, on_read: int) -> None:
-        self.inner = inner
-        self.engine = engine
-        self.on_read = on_read
-        self.reads = 0
-        self.lock: OwnerLock | None = None
-
-    async def capture(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> CaptureEvent | None:
-        self.reads += 1
-        if self.reads == self.on_read:
-            self.lock = OwnerLock(self.engine, user_id)
-            await self.lock.hold()
-        return await self.inner.capture(user_id, saved_item_id)
-
-
 async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     pipeline: Pipeline,
     committed_engine: AsyncEngine,
@@ -435,9 +456,9 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     ingestion_redis: ArqRedis,
     job_queue: ArqJobQueue,
 ) -> None:
-    # Try 1 fails at extract. Try 2 can't even start (the owner's row is locked
-    # until the worker stops), so arq runs out of tries with the item still
-    # enriching and a try left.
+    # Try 1 fails at extract. Try 2 can't even start (the owner's row is
+    # locked), so arq runs out of tries with the item still enriching and a try
+    # left.
     outage = ModelUnavailableError("synthetic outage", operation="generate", model="fake/text")
     pipeline.script(
         transcripts=[transcript("synthetic speech")],
@@ -445,56 +466,46 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     )
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
-    payloads = LockingPayloads(pipeline.payloads, committed_engine, on_read=2)
-    budget: dict[str, Any] = {
-        "max_tries": 2,
-        "run_deadline_seconds": 0.4,
-        "recording_seconds": 0.3,
-        "cleanup_reserve_seconds": 0.2,
-        "job_timeout_seconds": 1.0,
-    }
     await queue_index_job(job_queue, user_id, item_id)
 
-    try:
-        await run_burst_worker(
+    # Try 1 has the standard budget, so it reaches extract however slow the
+    # machine is; its worker is stopped as try 2 starts, before it spends a try.
+    payloads = HoldingPayloads(pipeline.payloads, on_read=2)
+    await run_until_held(
+        worker_for(
+            pipeline,
             settings,
             ingestion_redis,
-            pipeline.indexer(
-                payloads=payloads,
-                run_deadline_seconds=0.4,
-                failure_recording_seconds=0.3,
-                max_tries=2,
-            ),
-            **budget,
-        )
+            standard_budget(),
+            arq_tries=2,
+            item_tries=2,
+            payloads=payloads,
+        ),
+        payloads,
+    )
+    assert payloads.reached.is_set()
+    # Try 2 then stalls on the owner's row and gives up at its short deadline.
+    # arq counted the stopped run, so this is its third and last try.
+    lock = OwnerLock(committed_engine, user_id)
+    await lock.hold()
+    try:
+        await worker_for(
+            pipeline, settings, ingestion_redis, STALL_BUDGET, arq_tries=3, item_tries=2
+        ).main()
     finally:
-        if payloads.lock is not None:
-            await payloads.lock.release()
+        await lock.release()
 
     stranded = await load(pipeline.sessions, item_id)
     assert (stranded.status, stranded.indexing_attempts) == (ItemStatus.ENRICHING, 1)
-    assert payloads.lock is not None
     await age(pipeline, item_id, timedelta(hours=1))
     report = await pipeline.sweeper(job_queue, max_tries=2).sweep()
     assert report.requeued == 1
 
     # How fast the recovered run is isn't what this test checks, so it gets the
     # standard test budget rather than the short one that stranded the item.
-    standard = pipeline_settings()
-    await run_burst_worker(
-        settings,
-        ingestion_redis,
-        pipeline.indexer(
-            run_deadline_seconds=standard.indexing_run_deadline_seconds,
-            failure_recording_seconds=standard.indexing_failure_recording_seconds,
-            max_tries=2,
-        ),
-        max_tries=2,
-        run_deadline_seconds=standard.indexing_run_deadline_seconds,
-        recording_seconds=standard.indexing_failure_recording_seconds,
-        cleanup_reserve_seconds=standard.indexing_cleanup_reserve_seconds,
-        job_timeout_seconds=standard.indexing_job_timeout_seconds,
-    )
+    await worker_for(
+        pipeline, settings, ingestion_redis, standard_budget(), arq_tries=2, item_tries=2
+    ).main()
 
     done = await load(pipeline.sessions, item_id)
     assert (done.status, done.indexing_attempts) == (ItemStatus.DONE, 2)
