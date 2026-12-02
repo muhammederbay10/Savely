@@ -32,6 +32,13 @@ proof; it only counts against a reply that it contradicts.
 
 A reply whose message is missing or has the wrong shape raises
 `ModelResponseError`. It is never turned into an empty success.
+
+A reply that reached the output limit (`finish_reason` `length`) with no text
+and no tool call raises `OutputTruncatedError` instead: a reasoning model
+counts its hidden reasoning in `max_tokens` and can spend all of it thinking
+(SAV-55). Unlike a malformed reply, the caller may ask again. A request can
+cap the reasoning with `reasoning_max_tokens`, sent as OpenRouter's
+`reasoning.max_tokens`.
 """
 
 import json
@@ -51,6 +58,7 @@ from app.models.errors import (
     ModelRequestError,
     ModelResponseError,
     ModelUnavailableError,
+    OutputTruncatedError,
     ProviderPinViolationError,
     ProviderRouteUnavailableError,
     SchemaOutputError,
@@ -71,10 +79,13 @@ from app.models.openrouter.wire import (
     media_part,
     object_or_none,
     string_or_none,
+    token_usage,
 )
 
 _OPERATION = "generate"
 _ERROR_FINISH_REASON = "error"
+# The finish reason of a reply that reached the output limit.
+_LENGTH_FINISH_REASON = "length"
 _FUNCTION_TOOL_TYPE = "function"
 
 # OpenRouter answers one of these when no endpoint satisfies the `provider`
@@ -150,6 +161,8 @@ class ChatCompletionsGenerator(Generator):
                 cannot serve the call.
             ProviderPinViolationError: The model is pinned and the reply does
                 not prove that the pinned provider alone served it.
+            OutputTruncatedError: The reply reached the output limit before
+                it had any text or tool call.
             SchemaOutputError: A schema was requested and the reply is not a
                 JSON object.
             ModelResponseError: The reply's message is missing or malformed.
@@ -162,15 +175,19 @@ class ChatCompletionsGenerator(Generator):
         if message is None:
             raise self._response_error("the reply has no message object")
         tool_calls = self._tool_calls(message)
+        finish_reason = self._finish_reason(choice)
+        if not tool_calls and finish_reason == _LENGTH_FINISH_REASON:
+            self._raise_if_cut_off_before_text(message, body)
         text = self._text(message, has_tool_calls=bool(tool_calls))
         return GenerationResult(
             text=text,
-            structured=self._structured(request, text, tool_calls),
+            structured=self._structured(request, text, tool_calls, finish_reason, body),
             tool_calls=tool_calls,
-            finish_reason=self._finish_reason(choice),
+            finish_reason=finish_reason,
             model=string_or_none(body.get("model")) or self._call.model,
             provider=provider,
             cost_usd=cost_usd(body),
+            usage=token_usage(body),
         )
 
     def _payload(self, request: GenerationRequest) -> JsonObject:
@@ -194,6 +211,8 @@ class ChatCompletionsGenerator(Generator):
             payload["max_tokens"] = request.max_output_tokens
         if request.temperature is not None:
             payload["temperature"] = request.temperature
+        if request.reasoning_max_tokens is not None:
+            payload["reasoning"] = {"max_tokens": request.reasoning_max_tokens}
         provider = self._provider_preferences(request)
         if provider:
             payload["provider"] = provider
@@ -299,6 +318,18 @@ class ChatCompletionsGenerator(Generator):
             raise self._response_error("the provider reported an error in the reply")
         return choice
 
+    def _raise_if_cut_off_before_text(self, message: JsonObject, body: JsonObject) -> None:
+        """Raise `OutputTruncatedError` if a reply cut off at the limit has no text at all."""
+        content = message.get("content")
+        if content is None or (isinstance(content, str) and not content.strip()):
+            raise OutputTruncatedError(
+                operation=_OPERATION,
+                model=self._call.model,
+                finish_reason=_LENGTH_FINISH_REASON,
+                usage=token_usage(body),
+                cost_usd=cost_usd(body),
+            )
+
     def _text(self, message: JsonObject, *, has_tool_calls: bool) -> str:
         content = message.get("content")
         if isinstance(content, str):
@@ -339,17 +370,26 @@ class ChatCompletionsGenerator(Generator):
         return finish_reason
 
     def _structured(
-        self, request: GenerationRequest, text: str, tool_calls: tuple[ToolCall, ...]
+        self,
+        request: GenerationRequest,
+        text: str,
+        tool_calls: tuple[ToolCall, ...],
+        finish_reason: str,
+        body: JsonObject,
     ) -> JsonObject | None:
         if request.output_schema is None or tool_calls:
             return None
         structured = _json_object_from_text(text)
         if structured is None:
+            # The finish reason and counts only: the reply's text stays out.
             raise SchemaOutputError(
                 f"{_OPERATION} with {self._call.model} did not return a JSON object "
                 f"for schema '{request.output_schema.name}'",
                 operation=_OPERATION,
                 model=self._call.model,
+                finish_reason=finish_reason or None,
+                usage=token_usage(body),
+                cost_usd=cost_usd(body),
             )
         return structured
 

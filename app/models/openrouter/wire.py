@@ -1,4 +1,4 @@
-"""Small helpers for OpenRouter's JSON: safe reads, media parts and charges.
+"""Small helpers for OpenRouter's JSON: safe reads, media parts, charges and token counts.
 
 Responses are untrusted input. Every read goes through a helper that returns
 `None` for a missing or mistyped value, so a surprising response becomes a
@@ -8,7 +8,7 @@ clear error in the client instead of an `AttributeError` somewhere else.
 import base64
 import math
 
-from app.models.base import Audio, Image, Media, Video
+from app.models.base import Audio, Image, Media, TokenUsage, Video
 
 JsonObject = dict[str, object]
 
@@ -56,6 +56,34 @@ def cost_usd(body: JsonObject) -> float | None:
         return None
     cost = number_or_none(usage.get("cost"))
     return cost if cost is not None and cost >= 0 else None
+
+
+def token_usage(body: JsonObject) -> TokenUsage | None:
+    """Return the token counts a response reports in `usage`.
+
+    Args:
+        body: A response body.
+
+    Returns:
+        The counts, each `None` if absent or not a whole number that is not
+        negative; `None` if the body has no `usage` object.
+    """
+    usage = object_or_none(body.get("usage"))
+    if usage is None:
+        return None
+    details = object_or_none(usage.get("completion_tokens_details")) or {}
+    return TokenUsage(
+        prompt_tokens=_count_or_none(usage.get("prompt_tokens")),
+        completion_tokens=_count_or_none(usage.get("completion_tokens")),
+        reasoning_tokens=_count_or_none(details.get("reasoning_tokens")),
+    )
+
+
+def _count_or_none(value: object) -> int | None:
+    number = number_or_none(value)
+    if number is None or number < 0 or not number.is_integer():
+        return None
+    return int(number)
 
 
 def media_part(media: Media) -> JsonObject:

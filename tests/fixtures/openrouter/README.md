@@ -24,6 +24,7 @@ client together.
 | `chat_completion_schema.json` | `POST /api/v1/chat/completions` | A JSON-schema reply: the JSON is a string in `content`; routing metadata names the one selected provider |
 | `chat_completion_tool_calls.json` | `POST /api/v1/chat/completions` | A reply that calls a tool; `content` is null and `arguments` is a JSON string |
 | `chat_completion_after_fallback.json` | `POST /api/v1/chat/completions` | A reply served by the pinned provider after a failed attempt at another one |
+| `chat_completion_reasoning_exhausted.json` | `POST /api/v1/chat/completions` | A reply whose hidden reasoning used the whole output limit: `finish_reason` `length`, null `content`, no tool calls, and `usage.completion_tokens_details.reasoning_tokens` equal to `completion_tokens`. Its shape follows the anonymized replay of 1 Dec 2026 (SAV-55); no message text was kept |
 | `chat_completion_cache_replay.json` | `POST /api/v1/chat/completions` | A cache replay: OpenRouter strips the routing metadata from it |
 | `error_no_allowed_providers.json` | any completion route | The HTTP 404 when no allowed endpoint can serve the request, with its metadata |
 | `transcription_verbose.json` | `POST /api/v1/audio/transcriptions` | `verbose_json`: text, language, duration, segments, words |

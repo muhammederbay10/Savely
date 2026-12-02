@@ -6,6 +6,7 @@ database pointed at a closed local port. Nothing here calls a model or any
 other external service, and the key is synthetic.
 """
 
+import dataclasses
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,10 +15,20 @@ import httpx
 import pytest
 
 import app.models.factory
+from app.agent.agent import AgentAnswer
+from app.agent.replies.answers import AnswerMessages
+from app.models.base import GenerationRequest, Message, TokenUsage
+from app.models.fakes import FakeGenerator
+from tests.agent.agent_support import final_answer, partial_json_cut_off, reasoning_exhausted
 from tests.live.test_response_agent_live import (
+    ANY_LANGUAGE_QUESTIONS,
+    DELETION_REQUESTS,
     ENV_EXAMPLE,
     QUESTIONS,
     RUNS_PER_QUESTION,
+    RecordingGenerator,
+    describe_run,
+    effective_settings_line,
     env_example_agent_settings,
     live_run_blocker,
 )
@@ -27,7 +38,9 @@ pytest_plugins = ["pytester"]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIVE_MODULE = REPO_ROOT / "tests" / "live" / "test_response_agent_live.py"
 LIVE_MODULE_NAME = "tests.live.test_response_agent_live"
-LIVE_CASES = len(QUESTIONS) * RUNS_PER_QUESTION
+LIVE_CASES = (len(QUESTIONS) + len(ANY_LANGUAGE_QUESTIONS)) * RUNS_PER_QUESTION + len(
+    DELETION_REQUESTS
+)
 SYNTHETIC_KEY = "synthetic-openrouter-key-0000"
 # Port 9 (discard) is closed locally: a fixture that reached the database would fail fast.
 UNREACHABLE_DATABASE = "postgresql+asyncpg://synthetic:synthetic@127.0.0.1:9/postgres"
@@ -138,3 +151,75 @@ def test_the_live_check_uses_the_agent_settings_of_env_example() -> None:
     assert f"AGENT_MAX_STEPS={settings.agent_max_steps}" in lines
     assert f"AGENT_MAX_RESULTS_PER_ANSWER={settings.agent_max_results_per_answer}" in lines
     assert f"AGENT_MAX_OUTPUT_TOKENS={settings.agent_max_output_tokens}" in lines
+    assert f"AGENT_REASONING_MAX_TOKENS={settings.agent_reasoning_max_tokens}" in lines
+    assert f"DELETION_WORDING_MIN_PROBABILITY={settings.deletion_wording_min_probability}" in lines
+
+
+def test_explicit_environment_values_override_env_example(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SAV-55 review: the documented no-budget comparison and provider fallback
+    # set these in the environment; `.env.example` must not overwrite them.
+    monkeypatch.setenv("AGENT_REASONING_MAX_TOKENS", "0")
+    monkeypatch.setenv("DELETION_WORDING_MIN_PROBABILITY", "0.99")
+
+    settings = env_example_agent_settings()
+
+    assert settings.agent_reasoning_max_tokens == 0
+    assert settings.deletion_wording_min_probability == 0.99
+    # The rest still comes from `.env.example`.
+    lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    assert f"AGENT_MAX_OUTPUT_TOKENS={settings.agent_max_output_tokens}" in lines
+    line = effective_settings_line(settings)
+    assert "reasoning_max_tokens=0" in line
+    assert "deletion_wording_min_probability=0.99" in line
+
+
+def test_the_effective_settings_line_holds_no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", SYNTHETIC_KEY)
+
+    line = effective_settings_line(env_example_agent_settings())
+
+    assert SYNTHETIC_KEY not in line
+    assert "OPENROUTER" not in line
+
+
+async def test_a_cut_off_and_its_retry_count_as_two_model_calls() -> None:
+    recorder = RecordingGenerator(FakeGenerator([reasoning_exhausted(), final_answer("en", "Hi")]))
+    request = GenerationRequest(messages=[Message(role="user", content="hi")])
+
+    with pytest.raises(Exception, match="output limit"):
+        await recorder.generate(request)
+    await recorder.generate(request)
+
+    answer = AgentAnswer(
+        language="en",
+        messages=AnswerMessages(intro="Hi", results=()),
+        notices=frozenset(),
+        more_item_ids=(),
+        availability_gaps=(),
+    )
+    outcome = describe_run(1, recorder, answer)
+    assert "model_calls=2" in outcome
+    assert "cut_offs=1" in outcome
+
+
+async def test_a_partial_json_cut_off_and_its_retry_count_their_usage_once_each() -> None:
+    # SAV-55 review round 2: the recorder dropped the cut-off answer's tokens and
+    # charge, so `live_answer` understated what the failed call cost.
+    retry = dataclasses.replace(
+        final_answer("en", "Hi"),
+        usage=TokenUsage(prompt_tokens=500, completion_tokens=100, reasoning_tokens=20),
+        cost_usd=0.0001,
+    )
+    recorder = RecordingGenerator(FakeGenerator([partial_json_cut_off(), retry]))
+    request = GenerationRequest(messages=[Message(role="user", content="hi")])
+
+    with pytest.raises(Exception, match="did not return a JSON object"):
+        await recorder.generate(request)
+    await recorder.generate(request)
+
+    assert len(recorder.requests) == 2
+    assert recorder.cut_offs == 1
+    assert (recorder.completion_tokens, recorder.reasoning_tokens) == (500, 270)
+    assert recorder.cost_usd == pytest.approx(0.0004)

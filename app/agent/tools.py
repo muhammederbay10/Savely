@@ -34,13 +34,14 @@ these hold, and refuses otherwise:
 - the caller reports an explicit confirmation with this message
   (`ToolContext.deletion_confirmed`): a tap on the question's "Yes, delete"
   button, whose fixed payload the chat worker (SAV-18) checks with
-  `confirms_deletion`. A typed "yes" never counts; the question is asked again;
+  `confirms_deletion`. A typed "yes" never counts, whatever the question's
+  words say; the question is asked again;
 - the deadline (`DATA_DELETION_CONFIRM_SECONDS` after sending the question began) has not passed,
   checked right before erasing.
 
 A successful erasure ends the turn (`ToolOutcome.completion`): the "done"
-message was written in the user's language when the question was delivered, so
-no model or tool runs after the user is gone.
+message was written in the user's language with the question, before it was
+delivered, so no model or tool runs after the user is gone.
 
 **Searches are reported** with their arguments (`ToolOutcome.search`), so
 short-term memory (SAV-18) can keep the filters behind the last results and a
@@ -255,8 +256,8 @@ class ToolOutcome:
             The answer may only list these and the working set.
         notices: What the reply must tell the user about the results.
         availability_gaps: Streaming availability for the resolver to fetch (SAV-15).
-        asks_deletion_confirmation: The answer must be the fixed deletion
-            question instead of the model's reply.
+        asks_deletion_confirmation: The answer must be the deletion question,
+            written by the model in its `deletion` object, instead of its reply.
         completion: Set when the user's data was deleted; the turn ends with it.
         search: The search this call ran, when it was one and it ran.
         area_matches: The offered items in the area the search asked for,
@@ -882,7 +883,7 @@ class UserTools:
         # The event only, never who asked (owner update of 20 Nov 2026).
         logger.info("data_deletion_requested")
         return ToolOutcome(
-            content={"question": "the bot asks the user to confirm"},
+            content={"question": _WRITE_DELETION_QUESTION},
             asks_deletion_confirmation=True,
         )
 
@@ -895,7 +896,10 @@ class UserTools:
             # question is still open, the bot asks it again, with its button.
             if self._now() < pending.deadline:
                 return ToolOutcome(
-                    content={"asked_again": "only the Yes, delete button confirms"},
+                    content={
+                        "asked_again": "only a tap on the question's button confirms",
+                        "question": _WRITE_DELETION_QUESTION,
+                    },
                     asks_deletion_confirmation=True,
                 )
             return _deletion_refused()
@@ -922,6 +926,12 @@ class UserTools:
                 saved_items=deleted_items,
             ),
         )
+
+
+# What the deletion tools tell the model: it writes the question (record 0020).
+_WRITE_DELETION_QUESTION: Final = (
+    "write `deletion` in your answer, in the user's language; the bot asks it with its button"
+)
 
 
 def _deletion_refused() -> ToolOutcome:

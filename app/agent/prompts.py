@@ -1,4 +1,4 @@
-"""The wording the response agent sends to the text model, in one place, with a version.
+"""The wording the response agent sends to the models, in one place, with a version.
 
 The agent takes its wording from one `AgentPrompts` object, so the wording
 lives here and not in the agent's code, and tests pass their own. The
@@ -23,12 +23,15 @@ _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     "answer_too_long": frozenset({"max_bytes"}),
     "answer_cut_off": frozenset({"max_results"}),
     "outside_area": frozenset({"item_ids"}),
+    "deletion_wording_invalid": frozenset({"max_characters"}),
+    "deletion_wording_unclear": frozenset({"minutes"}),
+    "deletion_time_limit_check": frozenset({"minutes"}),
 }
 
 
 @dataclass(frozen=True)
 class AgentPrompts:
-    """Everything the response agent says to the text model.
+    """Everything the response agent says to the text model, and asks the decision model.
 
     Attributes:
         version: Names this wording, e.g. `2026-11-20.1`.
@@ -55,8 +58,18 @@ class AgentPrompts:
             limit; `{max_results}` is the most items one answer lists.
         answer_too_long: Sent back when the answer does not fit in one DM;
             `{max_bytes}` is the limit.
-        wording_request: Asks for the bot's fixed words in a language that has
-            no built-in wording.
+        reply_cut_off: Sent after a reply that reached the output limit before
+            it had any text or tool call, because the model reasoned too long.
+        deletion_wording_invalid: Sent back when the answer's `deletion` is
+            missing or breaks its rules; `{max_characters}` is the longest
+            button label.
+        deletion_wording_unclear: Sent back when the decision model did not
+            find the warning or the time limit in the deletion question;
+            `{minutes}` is the time limit.
+        deletion_warning_check: The decision model's yes/no question: does the
+            deletion question say the deletion can't be undone?
+        deletion_time_limit_check: The decision model's yes/no question: does
+            it say the user has `{minutes}` minutes to confirm?
     """
 
     version: str
@@ -72,7 +85,11 @@ class AgentPrompts:
     answer_too_long: str
     answer_now: str
     answer_cut_off: str
-    wording_request: str
+    reply_cut_off: str
+    deletion_wording_invalid: str
+    deletion_wording_unclear: str
+    deletion_warning_check: str
+    deletion_time_limit_check: str
 
     def __post_init__(self) -> None:
         """Reject empty wording and templates without exactly their placeholders.
@@ -111,7 +128,9 @@ def _placeholders(field_name: str, template: str) -> frozenset[str]:
 # 2026-11-21.1 adds short-term memory and the profile (SAV-18). Both are scored on the
 # eval set when SAV-19/20 exist. 2026-11-24.1 makes the model search before it answers,
 # adds `outcome` and the answer step (SAV-38). 2026-11-25.1 caps `item_ids` at the results
-# one answer sends and asks again after a cut-off answer (SAV-38 live check).
+# one answer sends and asks again after a cut-off answer (SAV-38 live check). 2026-12-01.1
+# has the model write the deletion question in the user's language, drops the wording
+# translation and asks again after a reply cut off by its reasoning (SAV-55, record 0020).
 # 2026-12-02.1 lists only saves in an asked area as matches and others as marked extras
 # (SAV-42). Change the version with any change to the wording.
 AGENT_PROMPTS: Final = AgentPrompts(
@@ -125,8 +144,11 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "- Call the tools before you answer. Never say what the user saved, or that nothing "
         "was found, unless a tool returned it in this conversation, and never say you will "
         "look: call the tool now.\n"
+        "- Think briefly, then act: call a tool or answer. If the message is unclear, search "
+        "with what it most likely means, or ask one short question.\n"
         "- Reply in the language of the user's latest message, whatever it is, in one or "
-        "two short sentences. Set `language` to its BCP 47 tag, e.g. 'en', 'tr', 'ja'.\n"
+        "two short sentences. Set `language` to its BCP 47 tag, e.g. 'en', 'tr', 'ja'. "
+        "Everything the user reads is written by you, in that language.\n"
         "- List at most {max_results} items to show in `item_ids` and `extra_item_ids` "
         "together, best first, using only ids the tools returned or the user's last "
         "results. They are sent as replies that quote each saved post, with its link and "
@@ -162,8 +184,17 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "means, with update_item. 'Watched', 'visited', 'read' and 'done' are status "
         "done; 'want to' is status want.\n"
         "- If the user asks to delete their data or account, in any words or language, call "
-        "request_data_deletion; a fixed question replaces your `reply`, so keep it short. "
-        "Call confirm_data_deletion only when this message clearly says yes to the deletion "
+        "request_data_deletion. When a tool asks for the deletion question, write `deletion` "
+        "in the user's language; it replaces your `reply`, so keep `reply` short. "
+        "`deletes`: what is deleted (all their saves, the saves' stored media, this "
+        "conversation and their profile). `warning`: one sentence that it can't be undone. "
+        "`confirm`: that tapping {{button}} within {{minutes}} minutes confirms and anything "
+        "else cancels; write {{button}} and {{minutes}} exactly once each, and the bot puts "
+        "in the button's label and the real number. `button`: a short label for that "
+        "button, such as 'Yes, delete'. `done`: the message sent after the deletion: "
+        "everything is deleted, and writing again starts fresh. Write no digits in any of "
+        "them. Otherwise `deletion` is null.\n"
+        "- Call confirm_data_deletion only when this message clearly says yes to the deletion "
         "question the bot just asked; otherwise never call it. If it refuses, nothing was "
         "deleted: tell the user so in one sentence."
     ),
@@ -210,9 +241,29 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "a shorter `reply` and at most {max_results} ids in `item_ids`; the other results "
         "are kept for 'show more'."
     ),
-    wording_request=(
-        "Translate the bot's fixed messages in `wording` into the language with the BCP 47 "
-        "tag `language`. Keep every placeholder in braces exactly as it is, add no other "
-        "braces, and keep each message as short as the original. Answer with the same keys."
+    reply_cut_off=(
+        "Your last reply was cut off before you wrote anything: you thought for too long. "
+        "Think briefly now, then do the next step at once."
+    ),
+    deletion_wording_invalid=(
+        "Your `deletion` is missing or breaks its rules. Write it again in the user's "
+        "language: `deletes`, `warning`, `confirm`, `button` and `done`, none of them empty "
+        "and none with digits or braces, except that `confirm` has {{button}} and "
+        "{{minutes}} exactly once each. `button` has at most {max_characters} characters."
+    ),
+    deletion_wording_unclear=(
+        "Your deletion question does not clearly say both things it must. Write `deletion` "
+        "again so that `warning` plainly says the deletion can't be undone, and `confirm` "
+        "plainly says the user has {minutes} minutes, written as {{minutes}}, to tap the "
+        "button."
+    ),
+    deletion_warning_check=(
+        "This message asks a user to confirm that all their data will be deleted. Does it "
+        "clearly tell them that the deletion cannot be undone?"
+    ),
+    deletion_time_limit_check=(
+        "This message asks a user to confirm that all their data will be deleted. Does it "
+        "clearly tell them that they have {minutes} minutes to confirm, counted in minutes, "
+        "not seconds, hours or days?"
     ),
 )

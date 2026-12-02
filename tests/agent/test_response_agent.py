@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.agent import AgentStepLimitError, AgentTurn, AgentWordingError
+from app.agent.agent import AgentStepLimitError, AgentTurn
 from app.agent.tools import (
     GET_ITEM_TOOL,
     NEAR_TOOL,
@@ -39,7 +39,6 @@ from tests.agent.agent_support import (
     structured_reply,
     tool_calls,
     tool_results,
-    translated_wording,
 )
 from tests.agent.retrieval_support import (
     BEBEK,
@@ -122,7 +121,6 @@ async def test_restaurants_in_a_district(
     assert card.source_message_id == MEZE_MESSAGE_ID
     assert answer.language == "tr"
     assert answer.messages.intro == "Beşiktaş'ta kaydettiğin 1 restoran:"
-    assert answer.messages.wording is not None
     assert answer.notices == frozenset()
 
 
@@ -243,7 +241,6 @@ async def test_nothing_found_is_a_clear_answer_with_no_results(
     (search,) = tool_results(under_test.generator.requests[1])
     assert search["found"] == 0
     assert answer.messages.results == ()
-    assert answer.messages.wording is None
     assert answer.notices == frozenset()
 
 
@@ -298,6 +295,7 @@ async def test_relaxed_filters_are_reported_as_broader_results(
                     "item_ids": [],
                     "extra_item_ids": [str(meze), str(kimchi)],
                     "outcome": "no_results",
+                    "deletion": None,
                 }
             ),
         ],
@@ -501,52 +499,39 @@ async def test_the_last_step_forbids_tools_and_the_step_limit_is_an_error(
 
 
 @pytest.mark.parametrize(
-    ("language", "separator", "question"),
-    [("ja", "、", "保存した場所"), ("es", " y ", "¿qué restaurantes guardé en Beşiktaş?")],
+    ("language", "question", "reply", "notice"),
+    [
+        ("ar", "المطاعم التي حفظتها في بشكتاش", "مطعم واحد في بشكتاش:", None),
+        ("de", "welche Restaurants habe ich gespeichert?", "Ein Restaurant:", None),
+        ("ja", "保存したレストラン", "保存したレストラン:", "近い結果も含みます。"),
+    ],
 )
-async def test_a_language_without_built_in_wording_gets_translated_wording(
+async def test_an_answer_in_any_language_is_sent_with_no_wording_call(
     session_factory: async_sessionmaker[AsyncSession],
     saves: Saves,
     language: str,
-    separator: str,
     question: str,
+    reply: str,
+    notice: str | None,
 ) -> None:
+    # SAV-55: an answer in a language without built-in wording was valid, but the
+    # agent then asked the model to translate the bot's fixed words, and that call
+    # failed. Every word is the model's now; nothing is asked after the answer.
     meze = saves.items["meze"].id
-    translated = translated_wording(language, separator)
     under_test = build_agent(
         session_factory,
         [
-            tool_calls((SEARCH_ITEMS_TOOL, {"category": "restaurant", "filters": {}})),
-            final_answer(language, f"{language}: 1", [meze]),
-            structured_reply(translated),
+            tool_calls((SEARCH_ITEMS_TOOL, {"category": "restaurant"})),
+            final_answer(language, reply, [meze], notice=notice),
         ],
     )
 
     answer = await under_test.agent.answer(turn(saves, question))
 
     assert answer.language == language
-    assert answer.messages.wording is not None
-    assert answer.messages.wording.list_separator == separator
-    wording_request = under_test.generator.requests[-1]
-    assert wording_request.tools == ()
-    assert f'"language": "{language}"' in str(wording_request.messages[-1].content)
-
-
-async def test_unusable_translated_wording_is_an_error_not_another_language(
-    session_factory: async_sessionmaker[AsyncSession], saves: Saves
-) -> None:
-    meze = saves.items["meze"].id
-    under_test = build_agent(
-        session_factory,
-        [
-            tool_calls((SEARCH_ITEMS_TOOL, {"category": "restaurant"})),
-            final_answer("ko", "1", [meze]),
-            structured_reply({"saved_named": "no placeholder"}),
-        ],
-    )
-
-    with pytest.raises(AgentWordingError):
-        await under_test.agent.answer(turn(saves, "베식타시 식당"))
+    assert answer.messages.intro == (reply if notice is None else f"{reply}\n\n{notice}")
+    assert [card.item_id for card in answer.messages.results] == [meze]
+    assert len(under_test.generator.requests) == 2
 
 
 async def test_an_item_without_an_entity_keeps_its_status_on_the_item(

@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 # and "Quick replies" pages). They are properties of the platform, not settings.
 MAX_TEXT_BYTES: Final = 1000
 MAX_QUICK_REPLIES: Final = 13
+# Meta cuts a quick reply's label after this many characters.
+MAX_QUICK_REPLY_TITLE_CHARACTERS: Final = 20
 
 # Meta's error codes for throttling (Graph API "Rate limiting" page): app,
 # user, page and custom limits, and the Instagram and Messenger business limits.
@@ -92,7 +94,8 @@ class QuickReply:
     """A button under a message. Tapping it sends `payload` back in a webhook.
 
     Attributes:
-        title: The button's label. Meta cuts it after 20 characters.
+        title: The button's label. Meta cuts it after
+            `MAX_QUICK_REPLY_TITLE_CHARACTERS` characters.
         payload: What the webhook reports when the user taps the button.
     """
 

@@ -22,16 +22,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.base import CaptureEvent, ChatMessage
-from app.agent.agent import AgentAnswer, AgentTurn, AgentWordingError
+from app.agent.agent import AgentAnswer, AgentStepLimitError, AgentTurn
 from app.agent.deletion_requests import PendingDeletion, RedisDeletionRequests
 from app.agent.replies.answers import AnswerSender, DeliveryReport
+from app.agent.replies.deletion import DELETION_CONFIRM_PAYLOAD
 from app.agent.replies.messenger import MessengerRequestError
-from app.agent.replies.templates import (
-    DELETION_CONFIRM_PAYLOAD,
-    deletion_confirmation,
-    deletion_done,
-    reply_wording,
-)
 from app.agent.send import send_answer
 from app.agent.tools import (
     CONFIRM_DATA_DELETION_TOOL,
@@ -50,15 +45,16 @@ from app.models.errors import ModelError, ModelUnavailableError
 from app.models.fakes import FakeGenerator
 from app.pipeline.media.storage import LocalMediaStore
 from tests.agent.agent_support import (
+    CONFIRM_MINUTES,
     CONFIRM_SECONDS,
     AgentUnderTest,
     FakeClock,
     build_agent,
+    deletion_answer,
+    deletion_wording,
     final_answer,
-    structured_reply,
     tool_calls,
     tool_results,
-    translated_wording,
 )
 from tests.agent.support import NOW as MESSENGER_NOW
 from tests.agent.support import build_messenger, json_response, sent
@@ -68,7 +64,6 @@ from tests.redis_inspection import all_stored_bytes
 HINT_WINDOW = timedelta(seconds=30)
 LEAVING_SENDER_ID = "1000000000000171"
 STAYING_SENDER_ID = "1000000000000172"
-CONFIRM_MINUTES = CONFIRM_SECONDS // 60
 VIDEO = b"synthetic video bytes"
 
 REQUEST = tool_calls((REQUEST_DATA_DELETION_TOOL, {}))
@@ -255,33 +250,34 @@ async def clean_up(stores: Stores, *users: SavedUser) -> None:
 
 @pytest.mark.parametrize(
     ("language", "text"),
-    [("en", "delete my data"), ("tr", "verilerimi sil"), ("es", "borra mis datos")],
+    [
+        ("en", "delete my data"),
+        ("tr", "verilerimi sil"),
+        ("ar", "احذف بياناتي"),
+        ("de", "lösch meine Daten"),
+    ],
 )
-async def test_a_request_in_any_language_gets_the_confirmation_question(
+async def test_a_request_in_any_language_gets_the_models_question_in_that_language(
     stores: Stores, language: str, text: str
 ) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
-    script: list[GenerationResult | ModelError] = [REQUEST, final_answer(language, "…")]
-    if language == "es":
-        script.append(structured_reply(translated_wording("es")))
-    agent = stores.agent(script)
+    agent = stores.agent([REQUEST, deletion_answer(language)])
 
     try:
         result = await answer(agent, user, text)
 
-        if language == "es":
-            wording = translated_wording("es")
-            expected = wording["deletion_confirmation"].format(minutes=CONFIRM_MINUTES)
-            done = wording["deletion_done"]
-        else:
-            expected = deletion_confirmation(CONFIRM_MINUTES, reply_wording(language)).text
-            done = deletion_done(reply_wording(language)).text
-        assert result.messages.intro == expected
+        wording = deletion_wording(language)
+        assert result.messages.intro == wording.question_text(CONFIRM_MINUTES)
+        assert (
+            result.messages.intro_quick_replies == wording.question(CONFIRM_MINUTES).quick_replies
+        )
         assert result.messages.results == ()
         assert result.deletion_confirmation is not None
-        assert result.deletion_confirmation.done_text == done
+        assert result.deletion_confirmation.done_text == wording.done_text()
         assert result.deletion_confirmation.language == language
         assert result.deleted_recipients == ()
+        # No other model call: no translation, and the reply is replaced.
+        assert len(agent.generator.requests) == 2
         assert await user_exists(stores, user.user_id)
     finally:
         await clean_up(stores, user)
@@ -293,7 +289,7 @@ async def test_an_explicit_yes_erases_every_store_and_ends_the_turn(
     leaving = await save_something(stores, LEAVING_SENDER_ID)
     staying = await save_something(stores, STAYING_SENDER_ID)
     # After the erasure nothing else may be asked: the model is down by then.
-    agent = stores.agent([REQUEST, final_answer("en", "…"), CONFIRM, MODEL_DOWN])
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM, MODEL_DOWN])
 
     try:
         await request_deletion(agent, leaving, "delete my data")
@@ -301,7 +297,7 @@ async def test_an_explicit_yes_erases_every_store_and_ends_the_turn(
         result = await answer(agent, leaving, "yes", confirmed=True)
 
         assert len(agent.generator.requests) == 3
-        assert result.messages.intro == deletion_done(reply_wording("en")).text
+        assert result.messages.intro == deletion_wording("en").done_text()
         assert result.deleted_recipients == (PlatformRecipient(INSTAGRAM, LEAVING_SENDER_ID),)
         assert result.deletion_confirmation is None
         assert not await user_exists(stores, leaving.user_id)
@@ -326,15 +322,14 @@ async def test_an_explicit_yes_erases_every_store_and_ends_the_turn(
         await clean_up(stores, leaving, staying)
 
 
-async def test_completion_needs_no_model_or_translation_after_the_erasure(
+async def test_completion_needs_no_model_call_after_the_erasure(
     stores: Stores, caplog: pytest.LogCaptureFixture
 ) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
     agent = stores.agent(
         [
             REQUEST,
-            final_answer("es", "…"),
-            structured_reply(translated_wording("es")),
+            deletion_answer("es"),
             # The model also asks for another tool in the same reply; it never runs.
             tool_calls((CONFIRM_DATA_DELETION_TOOL, {}), (SEARCH_ITEMS_TOOL, {"category": "x"})),
             MODEL_DOWN,
@@ -347,10 +342,10 @@ async def test_completion_needs_no_model_or_translation_after_the_erasure(
         with caplog.at_level(logging.INFO):
             result = await answer(agent, user, "sí", confirmed=True)
 
-        assert result.messages.intro == translated_wording("es")["deletion_done"]
+        assert result.messages.intro == deletion_wording("es").done_text()
         assert result.language == "es"
         assert result.deleted_recipients == (PlatformRecipient(INSTAGRAM, LEAVING_SENDER_ID),)
-        assert len(agent.generator.requests) == 4
+        assert len(agent.generator.requests) == 3
         tools_run = [r.tool for r in caplog.records if r.getMessage() == "agent_tool_called"]
         assert tools_run == [CONFIRM_DATA_DELETION_TOOL]
         assert not await user_exists(stores, user.user_id)
@@ -367,9 +362,9 @@ async def test_a_wrong_confirm_call_after_no_or_another_message_erases_nothing(
     agent = stores.agent(
         [
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
             final_answer("en", "Nothing deleted."),
         ]
@@ -393,15 +388,13 @@ async def test_a_wrong_confirm_call_after_no_or_another_message_erases_nothing(
 
 async def test_a_typed_yes_shows_the_question_and_its_button_again(stores: Stores) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
-    agent = stores.agent(
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "…"), CONFIRM]
-    )
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM, deletion_answer("en"), CONFIRM])
 
     try:
         await request_deletion(agent, user, "delete my data")
         typed_yes = await answer(agent, user, "yes")
 
-        expected = deletion_confirmation(CONFIRM_MINUTES, reply_wording("en"))
+        expected = deletion_wording("en").question(CONFIRM_MINUTES)
         assert typed_yes.messages.intro == expected.text
         assert typed_yes.messages.intro_quick_replies == expected.quick_replies
         assert typed_yes.deleted_recipients == ()
@@ -419,7 +412,7 @@ async def test_a_typed_yes_shows_the_question_and_its_button_again(stores: Store
 
 async def test_the_delivered_question_carries_the_delete_button(stores: Stores) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
-    agent = stores.agent([REQUEST, final_answer("tr", "…")])
+    agent = stores.agent([REQUEST, deletion_answer("tr")])
 
     try:
         result = await answer(agent, user, "verilerimi sil")
@@ -438,7 +431,7 @@ async def test_the_delivered_question_carries_the_delete_button(stores: Stores) 
         assert body["message"]["quick_replies"] == [  # type: ignore[index]
             {
                 "content_type": "text",
-                "title": reply_wording("tr").delete_button,
+                "title": deletion_wording("tr").button,
                 "payload": DELETION_CONFIRM_PAYLOAD,
             }
         ]
@@ -462,26 +455,21 @@ async def test_a_question_the_model_never_finished_is_not_executable(stores: Sto
         await clean_up(stores, user)
 
 
-async def test_a_question_that_could_not_be_translated_is_not_executable(
+async def test_a_question_the_model_never_wrote_properly_is_not_executable(
     stores: Stores,
 ) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
+    no_placeholder = deletion_answer("ko", confirm="ko: tap the button soon")
     agent = stores.agent(
-        [
-            REQUEST,
-            final_answer("ko", "…"),
-            structured_reply({"deletion_done": "incomplete wording"}),
-            CONFIRM,
-            final_answer("ko", "…"),
-        ]
+        [REQUEST, *[no_placeholder] * 4, CONFIRM, final_answer("ko", "…")],
     )
 
     try:
-        with pytest.raises(AgentWordingError):
+        with pytest.raises(AgentStepLimitError):
             await answer(agent, user, "내 데이터를 삭제해 줘")
         await answer(agent, user, "네", confirmed=True)
 
-        assert "Nothing was deleted" in str(tool_results(agent.generator.requests[4])[0])
+        assert "Nothing was deleted" in str(tool_results(agent.generator.requests[6])[0])
         assert await user_exists(stores, user.user_id)
     finally:
         await clean_up(stores, user)
@@ -489,7 +477,7 @@ async def test_a_question_that_could_not_be_translated_is_not_executable(
 
 async def test_a_question_that_was_not_sent_is_not_executable(stores: Stores) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
-    agent = stores.agent([REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "…")])
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "…")])
 
     try:
         result = await answer(agent, user, "delete my data")
@@ -506,7 +494,7 @@ async def test_a_question_that_was_not_sent_is_not_executable(stores: Stores) ->
 async def test_an_expired_request_deletes_nothing(stores: Stores) -> None:
     user = await save_something(stores, LEAVING_SENDER_ID)
     agent = stores.agent(
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "It expired.")]
+        [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "It expired.")]
     )
 
     try:
@@ -542,7 +530,7 @@ async def test_a_turn_that_starts_before_the_deadline_cannot_delete_after_it(
     user = await save_something(stores, LEAVING_SENDER_ID)
     # The confirming turn starts one second before the deadline; the model takes two.
     agent = stores.agent(
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "It expired.")],
+        [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "It expired.")],
         wrap_generator=lambda inner: SlowGenerator(inner, stores.clock, {3: 2.0}),
     )
 
@@ -567,7 +555,7 @@ async def test_confirming_without_a_request_or_in_the_same_turn_deletes_nothing(
             CONFIRM,
             final_answer("en", "Nothing to confirm."),
             tool_calls((REQUEST_DATA_DELETION_TOOL, {}), (CONFIRM_DATA_DELETION_TOOL, {})),
-            final_answer("en", "…"),
+            deletion_answer("en"),
         ]
     )
 
@@ -590,7 +578,7 @@ async def test_another_users_request_never_lets_this_user_delete(stores: Stores)
     agent = stores.agent(
         [
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
             final_answer("en", "Nothing to confirm."),
             tool_calls((CONFIRM_DATA_DELETION_TOOL, {"user_id": str(asking.user_id)})),
@@ -715,7 +703,7 @@ async def test_deletion_logs_hold_only_events_and_counts(
     user = await save_something(stores, LEAVING_SENDER_ID)
     request_text = f"please erase everything {user.marker}"
     confirm_text = f"yes, I am sure {user.marker}"
-    agent = stores.agent([REQUEST, final_answer("en", "…"), CONFIRM])
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM])
 
     try:
         caplog.clear()

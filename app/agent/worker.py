@@ -267,6 +267,7 @@ async def start_worker(ctx: JobContext) -> None:
             conversations=ConversationStore(sessions),
             agent=ResponseAgent(
                 generator=models.text_generator,
+                classifier=models.classifier,
                 toolbox=toolbox,
                 prompts=AGENT_PROMPTS,
                 settings=get_agent_settings(),

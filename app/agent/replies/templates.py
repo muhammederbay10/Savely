@@ -1,11 +1,13 @@
-"""The fixed wording of the bot's DMs, in the user's language.
+"""The fixed wording of the bot's save-flow DMs, in the user's language.
 
-Eight messages have fixed wording: the save confirmation, the collection
-confirmation, the "which one?" question, import progress, the error message,
-one line per search result (`docs/ARCHITECTURE.md` §3.1, §3.3 and §3.5,
-decision records 0004 and 0018), and the two messages of "delete my data": the
-confirmation question and the final "done". Everything else
-the bot says is written by the response agent (SAV-17).
+Four messages have fixed wording: the save confirmation, the collection
+confirmation, the "which one?" question and import progress
+(`docs/ARCHITECTURE.md` §3.1 and §3.3, decision record 0018). They are sent
+around a save, not as the answer to a question. Everything the bot says in a
+chat answer, the "delete my data" question and its "done" message included, is
+written by the response agent in the user's language (decision record 0020).
+The one fixed line in chat is the English error message the chat worker sends
+when the model itself failed (`app.agent.chat`).
 
 **Caller contract.** Every template takes a `ReplyWording`: the bot's own words
 in the user's language. Get it with `reply_wording(language, localized)`:
@@ -29,11 +31,6 @@ from typing import Final
 
 from app.agent.replies.messenger import MAX_QUICK_REPLIES, OutgoingMessage, QuickReply
 
-# The payload of the "Yes, delete" button under the deletion question (record
-# 0015, Q9). It is the bot's own fixed text, the same in every language; only a
-# tap on that button reports it, a typed "yes" never does.
-DELETION_CONFIRM_PAYLOAD: Final = "savely:delete_my_data:confirm"
-
 # Joins the parts of one line ("Kronotrop, Beşiktaş · open now"). The middle dot
 # is the bot's own layout, used in every language.
 SEPARATOR: Final = " · "
@@ -49,7 +46,6 @@ _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     "streaming_on": frozenset({"platforms"}),
     "import_progress": frozenset({"done", "total"}),
     "import_progress_with_counts": frozenset({"done", "total", "counts"}),
-    "deletion_confirmation": frozenset({"minutes"}),
 }
 
 
@@ -97,17 +93,7 @@ class ReplyWording:
         import_progress: Progress with nothing found yet; `{done}` and `{total}`.
         import_progress_with_counts: Progress with what was found; `{done}`,
             `{total}` and `{counts}`.
-        error: The message sent when the bot failed to handle a message.
-        open_now: Said of a place that is open now.
-        closed_now: Said of a place that is closed now.
         list_separator: Joins values in a list, e.g. ", " or "、".
-        deletion_confirmation: Asks the user to confirm "delete my data": it
-            names what goes (all saves, stored media, the conversation, the
-            profile), says it can't be undone, and that tapping the button
-            confirms; `{minutes}` is how long the request waits.
-        delete_button: The label of the button that confirms the deletion,
-            e.g. "Yes, delete". Meta cuts labels after 20 characters.
-        deletion_done: Says the data was deleted and that writing again starts fresh.
     """
 
     saved_named: str
@@ -119,13 +105,7 @@ class ReplyWording:
     none_of_these: str
     import_progress: str
     import_progress_with_counts: str
-    error: str
-    open_now: str
-    closed_now: str
     list_separator: str
-    deletion_confirmation: str
-    delete_button: str
-    deletion_done: str
 
     def __post_init__(self) -> None:
         """Reject empty wording and wrong placeholders.
@@ -179,17 +159,7 @@ _BUILT_IN_WORDINGS: Final[dict[str, ReplyWording]] = {
         none_of_these="None of these",
         import_progress="Imported {done}/{total}…",
         import_progress_with_counts="Imported {done}/{total}… {counts} so far",
-        error="Sorry, something went wrong on my side. Please try again in a few minutes.",
-        open_now="open now",
-        closed_now="closed now",
         list_separator=", ",
-        deletion_confirmation=(
-            "This deletes all your saves, their stored media, our conversation and your "
-            'profile. It can\'t be undone. To confirm, tap "Yes, delete" within {minutes} '
-            "minutes; anything else cancels it."
-        ),
-        delete_button="Yes, delete",
-        deletion_done=("Done: all your data is deleted. If you write again, you start fresh."),
     ),
     "tr": ReplyWording(
         saved_named="Kaydedildi: {item}",
@@ -201,17 +171,7 @@ _BUILT_IN_WORDINGS: Final[dict[str, ReplyWording]] = {
         none_of_these="Hiçbiri",
         import_progress="{done}/{total} içe aktarıldı…",
         import_progress_with_counts="{done}/{total} içe aktarıldı… şu ana kadar {counts}",
-        error="Üzgünüm, bir şeyler ters gitti. Lütfen birkaç dakika sonra tekrar dene.",
-        open_now="şu an açık",
-        closed_now="şu an kapalı",
         list_separator=", ",
-        deletion_confirmation=(
-            "Bu işlem tüm kayıtlarını, saklanan medyalarını, konuşmamızı ve profilini siler. "
-            'Geri alınamaz. Onaylamak için {minutes} dakika içinde "Evet, sil" düğmesine '
-            "dokun; başka bir mesaj işlemi iptal eder."
-        ),
-        delete_button="Evet, sil",
-        deletion_done=("Tamam: tüm verilerin silindi. Tekrar yazarsan sıfırdan başlarsın."),
     ),
 }
 
@@ -316,32 +276,6 @@ class ImportCount:
     count: int
 
 
-@dataclass(frozen=True)
-class ResultLine:
-    """One search result, sent as its own message.
-
-    Attributes:
-        position: The result's number, starting at 1.
-        total: How many results the answer shows.
-        name: The item's name, e.g. "Kronotrop"; `None` for an item with no
-            name yet (e.g. one that is still being indexed).
-        area: Where it is, e.g. "Beşiktaş", for places.
-        details: Further values to show as given, e.g. ("Sci-fi",).
-        open_now: Whether a place is open now; `None` when unknown or not a place.
-        link: A link to show, e.g. a Maps, TMDB or post link.
-        emoji: An emoji for the item's kind, e.g. "🍽".
-    """
-
-    position: int
-    total: int
-    name: str | None
-    area: str | None = None
-    details: tuple[str, ...] = ()
-    open_now: bool | None = None
-    link: str | None = None
-    emoji: str | None = None
-
-
 def save_confirmation(summary: SavedItemSummary, wording: ReplyWording) -> OutgoingMessage:
     """Build the DM that confirms a save and says how it was saved.
 
@@ -443,98 +377,6 @@ def import_progress(
         done=done, total=total, counts=wording.list_separator.join(found)
     )
     return OutgoingMessage(text=text)
-
-
-def error_message(wording: ReplyWording) -> OutgoingMessage:
-    """Build the DM sent when the bot failed to handle the user's message.
-
-    Args:
-        wording: The bot's words in the user's language, from `reply_wording`.
-
-    Returns:
-        A short apology that asks the user to try again later.
-    """
-    return OutgoingMessage(text=wording.error)
-
-
-def deletion_confirmation(minutes: int, wording: ReplyWording) -> OutgoingMessage:
-    """Build the question that asks the user to confirm "delete my data", with its button.
-
-    Args:
-        minutes: How long the request waits for the confirmation.
-        wording: The bot's words in the user's language, from `reply_wording`.
-
-    Returns:
-        What is deleted, that it can't be undone and how to confirm, with one
-        "Yes, delete" button whose payload is `DELETION_CONFIRM_PAYLOAD`.
-    """
-    return OutgoingMessage(
-        text=wording.deletion_confirmation.format(minutes=minutes),
-        quick_replies=(QuickReply(title=wording.delete_button, payload=DELETION_CONFIRM_PAYLOAD),),
-    )
-
-
-def confirms_deletion(quick_reply_payload: str | None) -> bool:
-    """Tell whether a message is a tap on the deletion question's "Yes, delete" button.
-
-    The chat worker (SAV-18) sets `AgentTurn.deletion_confirmed` from it. The
-    tools still check that a delivered question is waiting for this sender's
-    next message and that it hasn't expired.
-
-    Args:
-        quick_reply_payload: `ChatMessage.quick_reply_payload` of the message.
-
-    Returns:
-        True only for the button's fixed payload; never for typed text.
-    """
-    return quick_reply_payload == DELETION_CONFIRM_PAYLOAD
-
-
-def deletion_done(wording: ReplyWording) -> OutgoingMessage:
-    """Build the last message after the user's data was deleted.
-
-    Args:
-        wording: The bot's words in the user's language, from `reply_wording`.
-
-    Returns:
-        That the data is gone and that writing again starts fresh.
-    """
-    return OutgoingMessage(text=wording.deletion_done)
-
-
-def result_reply(
-    line: ResultLine, reply_to_message_id: str | None, wording: ReplyWording
-) -> OutgoingMessage:
-    """Build the message for one search result.
-
-    When the item has a message id, the message replies to it, so Instagram
-    shows the saved reel above the line (decision record 0004).
-
-    Args:
-        line: The result to show.
-        reply_to_message_id: The item's `source_message_id`, or `None` when it
-            has none (e.g. an imported item); then put the post link in `line.link`.
-        wording: The bot's words in the user's language, from `reply_wording`.
-
-    Returns:
-        E.g. "🍽 1/3 · Kronotrop, Beşiktaş · open now · https://maps…", as a
-        reply to the saved reel.
-
-    Raises:
-        ValueError: If `position` is not between 1 and `total`.
-    """
-    if not 1 <= line.position <= line.total:
-        raise ValueError("position must be between 1 and total")
-    named = [part for part in (line.name, line.area) if part is not None]
-    parts = [_with_emoji_before(line.emoji, f"{line.position}/{line.total}")]
-    if named:
-        parts.append(wording.list_separator.join(named))
-    parts.extend(line.details)
-    if line.open_now is not None:
-        parts.append(wording.open_now if line.open_now else wording.closed_now)
-    if line.link is not None:
-        parts.append(line.link)
-    return OutgoingMessage(text=SEPARATOR.join(parts), reply_to_message_id=reply_to_message_id)
 
 
 def _with_emoji_before(emoji: str | None, text: str) -> str:

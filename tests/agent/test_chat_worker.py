@@ -8,6 +8,7 @@ id and text is synthetic.
 """
 
 import itertools
+import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,13 +26,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from app.agent.agent import AgentAnswer, AgentTurn
-from app.agent.chat import ChatOutcome, RetryLaterError
-from app.agent.replies.templates import (
-    DELETION_CONFIRM_PAYLOAD,
-    deletion_confirmation,
-    deletion_done,
-    reply_wording,
-)
+from app.agent.chat import EMERGENCY_ERROR_TEXT, ChatOutcome, RetryLaterError
+from app.agent.replies.deletion import DELETION_CONFIRM_PAYLOAD
 from app.agent.tools import (
     CONFIRM_DATA_DELETION_TOOL,
     REQUEST_DATA_DELETION_TOOL,
@@ -45,7 +41,16 @@ from app.db.deletion import UserDataEraser
 from app.ingestion.jobs import ANSWER_CHAT_MESSAGE_JOB, CHAT_QUEUE, chat_job_id
 from app.memory.session import ReplyState, Session
 from app.models.errors import ModelRequestError, ModelUnavailableError
-from tests.agent.agent_support import CONFIRM_SECONDS, MAX_STEPS, final_answer, tool_calls
+from tests.agent.agent_support import (
+    CONFIRM_MINUTES,
+    CONFIRM_SECONDS,
+    MAX_STEPS,
+    deletion_answer,
+    deletion_wording,
+    final_answer,
+    reasoning_exhausted,
+    tool_calls,
+)
 from tests.agent.chat_support import (
     FIRST_TEXT_AT,
     ChatStores,
@@ -62,7 +67,6 @@ from tests.redis_inspection import all_stored_bytes
 SENDER_ID = "1000000000000191"
 OTHER_SENDER_ID = "1000000000000192"
 REPEATED_POST_ID = "18000000000000291"
-CONFIRM_MINUTES = CONFIRM_SECONDS // 60
 RETRY_DELAY_SECONDS = 3.0
 MAX_TRIES = 3
 
@@ -70,8 +74,8 @@ REQUEST = tool_calls((REQUEST_DATA_DELETION_TOOL, {}))
 CONFIRM = tool_calls((CONFIRM_DATA_DELETION_TOOL, {}))
 MODEL_DOWN = ModelUnavailableError("synthetic outage", operation="generate", model="fake/text")
 REJECTED = ModelRequestError("synthetic rejection", operation="generate", model="fake/text")
-QUESTION = deletion_confirmation(CONFIRM_MINUTES, reply_wording("en")).text
-DONE = deletion_done(reply_wording("en")).text
+QUESTION = deletion_wording("en").question_text(CONFIRM_MINUTES)
+DONE = deletion_wording("en").done_text()
 
 
 def chat_settings(**overrides: object) -> ChatSettings:
@@ -153,7 +157,7 @@ async def test_a_yes_delete_tap_right_after_the_delivered_question_deletes(
     chat_stores: ChatStores,
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     asked = await chat_stores.send_text(user_id, "delete my data")
     assert await chat.responder.respond(user_id, asked, last_try=False) is ChatOutcome.ANSWERED
 
@@ -174,10 +178,12 @@ async def test_a_typed_yes_a_later_tap_or_an_expired_tap_deletes_nothing(
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
     # The model calls confirm_data_deletion every time; only code decides.
-    script = [REQUEST, final_answer("en", "…")]
+    script = [REQUEST, deletion_answer("en")]
     if when == "later-tap":
         script.append(final_answer("en", "Hi!"))
-    script.extend([CONFIRM, final_answer("en", "Nothing was deleted.")])
+    # A typed "yes" makes the tool ask the question again, which the model writes.
+    asked_again = deletion_answer("en") if when == "typed-yes" else None
+    script.extend([CONFIRM, asked_again or final_answer("en", "Nothing was deleted.")])
     chat = build_chat(chat_stores, script)
     asked = await chat_stores.send_text(user_id, "delete my data")
     await chat.responder.respond(user_id, asked, last_try=False)
@@ -209,7 +215,7 @@ async def test_another_users_tap_deletes_neither_of_them(chat_stores: ChatStores
     asking = await chat_stores.new_user(SENDER_ID)
     tapping = await chat_stores.new_user(OTHER_SENDER_ID)
     chat = build_chat(
-        chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "No.")]
+        chat_stores, [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "No.")]
     )
     asked = await chat_stores.send_text(asking, "delete my data")
     await chat.responder.respond(asking, asked, last_try=False)
@@ -245,7 +251,7 @@ async def test_a_tap_after_another_message_deletes_nothing_even_if_its_job_runs_
         chat_stores,
         [
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
             final_answer("en", "Nothing was deleted."),
             final_answer("en", "Kept."),
@@ -269,7 +275,7 @@ async def test_a_tap_after_a_shared_post_deletes_nothing(chat_stores: ChatStores
     user_id = await chat_stores.new_user(SENDER_ID)
     chat = build_chat(
         chat_stores,
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "Nothing was deleted.")],
+        [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "Nothing was deleted.")],
     )
     await ask_to_delete(chat_stores, chat, user_id)
     await chat_stores.share(user_id)
@@ -285,7 +291,7 @@ async def test_a_repeated_delivery_of_an_earlier_share_does_not_stand_in_the_way
     chat_stores: ChatStores,
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     shared = await chat_stores.share(user_id)
     await ask_to_delete(chat_stores, chat, user_id)
     # Meta delivers the share sent before the question again.
@@ -304,7 +310,7 @@ async def test_a_new_share_of_an_already_shared_post_still_stands_in_the_way(
     user_id = await chat_stores.new_user(SENDER_ID)
     chat = build_chat(
         chat_stores,
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "Nothing was deleted.")],
+        [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "Nothing was deleted.")],
     )
     await chat_stores.share(user_id, post_id=REPEATED_POST_ID)
     await ask_to_delete(chat_stores, chat, user_id)
@@ -338,7 +344,7 @@ async def test_a_question_whose_request_failed_to_save_once_still_becomes_confir
     chat_stores: ChatStores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     failing(monkeypatch, chat_stores.requests, "save", times=1)
 
     await ask_to_delete(chat_stores, chat, user_id)
@@ -358,7 +364,7 @@ async def test_a_question_whose_request_is_saved_by_a_later_try_keeps_its_messag
     chat_stores: ChatStores, monkeypatch: pytest.MonkeyPatch, meanwhile: str
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    script = [REQUEST, final_answer("en", "…")]
+    script = [REQUEST, deletion_answer("en")]
     if meanwhile == "another-message":
         script.append(final_answer("en", "Hello."))
     script.extend([CONFIRM, final_answer("en", "Nothing was deleted.")])
@@ -396,10 +402,10 @@ async def test_an_older_questions_late_storing_never_replaces_a_newer_question(
         chat_stores,
         [
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             final_answer("en", "Kept."),
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
         ],
     )
@@ -428,7 +434,7 @@ async def test_an_older_questions_late_storing_never_brings_back_a_used_up_reque
     chat_stores: ChatStores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), final_answer("en", "Kept.")])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), final_answer("en", "Kept.")])
     outage = failing(monkeypatch, chat_stores.memory, "remember", times=None)
     question = await chat_stores.send_text(user_id, "delete my data")
     with pytest.raises(RetryLaterError):
@@ -449,7 +455,7 @@ async def test_a_tap_whose_job_is_retried_later_still_deletes(
     chat_stores: ChatStores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     await ask_to_delete(chat_stores, chat, user_id)
     tapped = await tap_yes_delete(chat_stores, user_id)
     load = chat_stores.memory.load
@@ -479,7 +485,7 @@ async def test_a_message_retried_while_a_later_tap_runs_lets_the_tap_delete_noth
         chat_stores,
         [
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             MODEL_DOWN,
             CONFIRM,
             final_answer("en", "Nothing was deleted."),
@@ -503,7 +509,7 @@ async def test_a_repeated_delivery_of_an_earlier_message_does_not_stand_in_the_w
     chat_stores: ChatStores,
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     asked = await chat_stores.send_text(user_id, "delete my data")
     await chat.responder.respond(user_id, asked, last_try=False)
     # Meta delivers the request again after the question was sent.
@@ -520,7 +526,7 @@ async def test_a_tap_delivered_twice_is_one_job_that_deletes_once(
     chat_stores: ChatStores, ingestion_redis: ArqRedis
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
-    chat = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    chat = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     await ask_to_delete(chat_stores, chat, user_id)
     tapped = await tap_yes_delete(chat_stores, user_id)
 
@@ -556,7 +562,7 @@ async def test_after_delete_my_data_the_session_working_set_messages_and_profile
             final_answer("en", f"Noted {marker}. Your restaurant:", [item.id]),
             final_answer("en", f"Hello {marker}"),
             REQUEST,
-            final_answer("en", "…"),
+            deletion_answer("en"),
             CONFIRM,
         ],
     )
@@ -603,7 +609,7 @@ async def test_a_passing_failure_is_retried_and_sends_nothing_yet(chat_stores: C
     assert chat.sent_texts() == ["Here you go."]
 
 
-async def test_the_last_try_sends_the_error_message_in_the_users_language(
+async def test_the_last_try_sends_the_fixed_english_error_message_to_any_user(
     chat_stores: ChatStores,
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
@@ -615,7 +621,8 @@ async def test_the_last_try_sends_the_error_message_in_the_users_language(
     outcome = await chat.responder.respond(user_id, receipt, last_try=True)
 
     assert outcome is ChatOutcome.FAILED
-    assert chat.sent_texts()[-1] == reply_wording("tr").error
+    # The model may be what failed, so it can't write this line (record 0020).
+    assert chat.sent_texts()[-1] == EMERGENCY_ERROR_TEXT
     assert await count_messages(chat_stores, user_id) == 2
 
 
@@ -634,7 +641,48 @@ async def test_a_failure_that_would_repeat_sends_the_error_message_at_once(
     outcome = await chat.responder.respond(user_id, receipt, last_try=False)
 
     assert outcome is ChatOutcome.FAILED
-    assert chat.sent_texts() == [reply_wording("en").error]
+    assert chat.sent_texts() == [EMERGENCY_ERROR_TEXT]
+
+
+async def test_a_failed_answer_is_logged_with_its_reason_and_no_text(
+    chat_stores: ChatStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    user_id = await chat_stores.new_user(SENDER_ID)
+    # Every step's reasoning used the whole output limit (SAV-55).
+    chat = build_chat(chat_stores, [reasoning_exhausted()] * (MAX_STEPS + 1))
+    text = "Gave a synthetic-private-thing"
+    receipt = await chat_stores.send_text(user_id, text)
+
+    with caplog.at_level(logging.INFO):
+        outcome = await chat.responder.respond(user_id, receipt, last_try=False)
+
+    assert outcome is ChatOutcome.FAILED
+    assert chat.sent_texts() == [EMERGENCY_ERROR_TEXT]
+    (failed,) = [record for record in caplog.records if record.message == "chat_answer_failed"]
+    assert failed.__dict__["error"] == "AgentStepLimitError"
+    assert failed.__dict__["steps"] == MAX_STEPS + 1
+    assert failed.__dict__["cut_offs"] == MAX_STEPS + 1
+    assert failed.__dict__["rejections"] == []
+    cut_offs = [record for record in caplog.records if record.message == "agent_reply_cut_off"]
+    assert {record.__dict__["finish_reason"] for record in cut_offs} == {"length"}
+    logged = " ".join(str(record.__dict__) for record in caplog.records)
+    assert "synthetic-private-thing" not in logged
+
+
+async def test_a_model_failure_is_logged_with_the_models_own_reason(
+    chat_stores: ChatStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    user_id = await chat_stores.new_user(SENDER_ID)
+    chat = build_chat(chat_stores, [REJECTED])
+    receipt = await chat_stores.send_text(user_id, "anything saved?")
+
+    with caplog.at_level(logging.INFO):
+        await chat.responder.respond(user_id, receipt, last_try=False)
+
+    (failed,) = [record for record in caplog.records if record.message == "chat_answer_failed"]
+    assert failed.__dict__["error"] == "ModelRequestError"
+    assert failed.__dict__["reason"] == "synthetic rejection"
+    assert failed.__dict__["operation"] == "generate"
 
 
 async def test_an_answer_whose_sending_started_is_never_sent_again(

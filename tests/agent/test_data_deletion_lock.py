@@ -27,7 +27,13 @@ from app.ingestion.jobs import ArqJobQueue
 from app.ingestion.repository import lock_user
 from app.ingestion.session_state import RedisIngestionState
 from app.pipeline.media.storage import LocalMediaStore
-from tests.agent.agent_support import CONFIRM_SECONDS, FakeClock, final_answer, tool_results
+from tests.agent.agent_support import (
+    CONFIRM_SECONDS,
+    FakeClock,
+    deletion_answer,
+    final_answer,
+    tool_results,
+)
 from tests.agent.test_data_deletion import (
     CONFIRM,
     LEAVING_SENDER_ID,
@@ -110,7 +116,7 @@ async def test_a_lock_wait_that_crosses_the_deadline_erases_nothing(
     stores = committed_stores
     user = await save_something(stores, LEAVING_SENDER_ID)
     agent = stores.agent(
-        [REQUEST, final_answer("en", "…"), CONFIRM, final_answer("en", "It expired.")]
+        [REQUEST, deletion_answer("en"), CONFIRM, final_answer("en", "It expired.")]
     )
     locked, release = asyncio.Event(), asyncio.Event()
 
@@ -152,7 +158,7 @@ async def test_a_lock_released_before_the_deadline_still_erases(
 ) -> None:
     stores = committed_stores
     user = await save_something(stores, LEAVING_SENDER_ID)
-    agent = stores.agent([REQUEST, final_answer("en", "…"), CONFIRM])
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM])
     locked, release = asyncio.Event(), asyncio.Event()
 
     try:

@@ -8,6 +8,7 @@ from app.models.base import (
     GenerationRequest,
     Message,
     OutputSchema,
+    TokenUsage,
     ToolCall,
     ToolDefinition,
 )
@@ -16,6 +17,7 @@ from app.models.clients.deepseek import DeepSeekGenerator
 from app.models.errors import (
     ModelResponseError,
     ModelUnavailableError,
+    OutputTruncatedError,
     ProviderPinViolationError,
     ProviderRouteUnavailableError,
     SchemaOutputError,
@@ -761,3 +763,144 @@ async def test_text_reply_with_an_empty_tool_call_list_is_valid(
 
     assert result.text == "Three places match."
     assert result.tool_calls == ()
+
+
+# SAV-55: the hidden reasoning used the whole output limit, so the reply has no
+# text and no tool call. The replay of 1 Dec 2026 got this on a normal tool step.
+REASONING_EXHAUSTED_USAGE = TokenUsage(
+    prompt_tokens=2310, completion_tokens=600, reasoning_tokens=600
+)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        GenerationRequest(messages=QUESTION.messages, tools=[SEARCH_TOOL], max_output_tokens=600),
+        GenerationRequest(
+            messages=QUESTION.messages, output_schema=EXTRACTION_SCHEMA, max_output_tokens=600
+        ),
+        GenerationRequest(messages=QUESTION.messages, max_output_tokens=600),
+    ],
+    ids=["tool step", "schema step", "plain"],
+)
+async def test_a_reply_cut_off_before_any_text_is_truncated_not_malformed(
+    connect: Connect, catalog: ModelCatalog, request_: GenerationRequest
+) -> None:
+    _, transport = connect([fixture_response("chat_completion_reasoning_exhausted.json")])
+
+    with pytest.raises(OutputTruncatedError) as raised:
+        await generator(transport, catalog).generate(request_)
+
+    assert raised.value.finish_reason == "length"
+    assert raised.value.usage == REASONING_EXHAUSTED_USAGE
+    assert raised.value.cost_usd == 0.000412
+
+
+@pytest.mark.parametrize("content", ["", "   "])
+async def test_a_blank_reply_cut_off_at_the_limit_is_truncated_too(
+    connect: Connect, catalog: ModelCatalog, content: str
+) -> None:
+    body = load_fixture("chat_completion_reasoning_exhausted.json")
+    body["choices"][0]["message"]["content"] = content
+    _, transport = connect([json_response(body)])
+
+    with pytest.raises(OutputTruncatedError):
+        await generator(transport, catalog).generate(QUESTION)
+
+
+async def test_a_null_reply_that_was_not_cut_off_stays_malformed(
+    connect: Connect, catalog: ModelCatalog
+) -> None:
+    body = load_fixture("chat_completion_reasoning_exhausted.json")
+    body["choices"][0]["finish_reason"] = "stop"
+    _, transport = connect([json_response(body)])
+
+    with pytest.raises(ModelResponseError) as raised:
+        await generator(transport, catalog).generate(QUESTION)
+
+    assert type(raised.value) is ModelResponseError
+
+
+async def test_the_reply_reports_its_token_usage(connect: Connect, catalog: ModelCatalog) -> None:
+    body = load_fixture("chat_completion_tool_calls.json")
+    body["usage"]["completion_tokens_details"] = {"reasoning_tokens": 12}
+    _, transport = connect([json_response(body)])
+    request = GenerationRequest(messages=QUESTION.messages, tools=[SEARCH_TOOL])
+
+    result = await generator(transport, catalog).generate(request)
+
+    assert result.usage == TokenUsage(prompt_tokens=420, completion_tokens=31, reasoning_tokens=12)
+
+
+async def test_a_reply_without_usage_reports_none(connect: Connect, catalog: ModelCatalog) -> None:
+    body = load_fixture("chat_completion_tool_calls.json")
+    del body["usage"]
+    _, transport = connect([json_response(body)])
+    request = GenerationRequest(messages=QUESTION.messages, tools=[SEARCH_TOOL])
+
+    result = await generator(transport, catalog).generate(request)
+
+    assert result.usage is None
+
+
+async def test_a_reasoning_budget_is_sent_as_openrouters_reasoning_max_tokens(
+    connect: Connect, catalog: ModelCatalog
+) -> None:
+    server, transport = connect([fixture_response("chat_completion_tool_calls.json")])
+    request = GenerationRequest(
+        messages=QUESTION.messages,
+        tools=[SEARCH_TOOL],
+        max_output_tokens=1200,
+        reasoning_max_tokens=400,
+    )
+
+    await generator(transport, catalog).generate(request)
+
+    assert server.only_request.body["max_tokens"] == 1200
+    assert server.only_request.body["reasoning"] == {"max_tokens": 400}
+
+
+async def test_no_reasoning_budget_sends_no_reasoning_object(
+    connect: Connect, catalog: ModelCatalog
+) -> None:
+    server, transport = connect([fixture_response("chat_completion_tool_calls.json")])
+
+    await generator(transport, catalog).generate(
+        GenerationRequest(messages=QUESTION.messages, tools=[SEARCH_TOOL])
+    )
+
+    assert "reasoning" not in server.only_request.body
+
+
+async def test_partial_json_cut_off_at_the_limit_keeps_its_metadata_but_no_content(
+    connect: Connect, catalog: ModelCatalog
+) -> None:
+    body = load_fixture("chat_completion_reasoning_exhausted.json")
+    body["choices"][0]["message"]["content"] = '{"language": "ar", "reply": "\u0645\u0637'
+    _, transport = connect([json_response(body)])
+    request = GenerationRequest(
+        messages=QUESTION.messages, output_schema=EXTRACTION_SCHEMA, max_output_tokens=600
+    )
+
+    with pytest.raises(SchemaOutputError) as raised:
+        await generator(transport, catalog).generate(request)
+
+    assert not isinstance(raised.value, OutputTruncatedError)
+    assert raised.value.finish_reason == "length"
+    assert raised.value.usage == REASONING_EXHAUSTED_USAGE
+    assert raised.value.cost_usd == 0.000412
+    assert "language" not in str(raised.value) and "\u0645" not in str(raised.value)
+
+
+async def test_non_json_that_was_not_cut_off_reports_its_finish_reason(
+    connect: Connect, catalog: ModelCatalog
+) -> None:
+    body = load_fixture("chat_completion_schema.json")
+    body["choices"][0]["message"]["content"] = "Here is the JSON you asked for."
+    _, transport = connect([json_response(body)])
+    request = GenerationRequest(messages=QUESTION.messages, output_schema=EXTRACTION_SCHEMA)
+
+    with pytest.raises(SchemaOutputError) as raised:
+        await generator(transport, catalog).generate(request)
+
+    assert raised.value.finish_reason == "stop"

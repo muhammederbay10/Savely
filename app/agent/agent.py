@@ -19,27 +19,51 @@ of an answer that was cut off:
    it, a notice when search fell back, the ids of the items to show, the ids
    of any other saves shown as extras, and `outcome`, which says whether the
    reply shows results. It is checked before it is accepted: it may list only
-   items the tools returned (or the user's last results), it must carry a
-   notice when a search fell back, an answer that says it shows results must
-   list them (and one that found nothing lists none), when the turn searched
-   an area its results are only items in that area, and it must fit in one
-   DM. A wrong answer is sent back
-   to the model with what was wrong, within the same step limit; a malformed
-   one is asked for again in the answer step, any other goes back to a tool
-   step, so the model can search before it answers again.
-5. **A cut-off answer.** An answer that hits the output limit is no JSON
-   (`SchemaOutputError`). It is asked for again in the answer step, shorter
-   and with at most `AGENT_MAX_RESULTS_PER_ANSWER` items. The first such retry
-   of a turn gets one call beyond the step limit, so a cut-off answer at the
-   last step still recovers; another cut-off uses the normal steps. A prose
-   reply cut off in a tool step is dropped, not kept as the answer's draft.
+   items the tools returned (or the user's last results), when the turn
+   searched an area it lists as results only items in that area, it must
+   carry a notice when a search fell back, an answer that says it shows
+   results must list them (and one that found nothing lists none), and it
+   must fit in one DM. A wrong answer is sent back to the model with what was
+   wrong, within the same step limit. One that lists items no tool returned,
+   or whose outcome doesn't match its items, goes back to a tool step, so the
+   model can search before it answers again; any other (malformed, results
+   outside the area, a missing notice, too long, an unusable deletion
+   question) is asked for again in the answer step, because searching again
+   can't fix it and would use up the steps (SAV-55).
+   Every word the user sees is the model's, in their language: the reply, the
+   notice and the deletion question. There is no table of fixed wording and
+   no translation call (decision record 0020). The result lines under the
+   reply hold only values from the tools.
+5. **A cut-off reply.** A reasoning model counts its hidden reasoning in the
+   output limit. Every step sends `AGENT_REASONING_MAX_TOKENS` as the most it
+   may reason, so the rest is left for the reply. A reply that still reached
+   the limit with no text and no tool call (`OutputTruncatedError`), in any
+   step, is asked for again in the same step, with a note to think briefly.
+   An answer whose JSON was cut off (`SchemaOutputError`) is asked for again
+   in the answer step, shorter and with at most `AGENT_MAX_RESULTS_PER_ANSWER`
+   items. The first retry of either kind in a turn gets one call beyond the
+   step limit, so a cut-off at the last step still recovers; any other uses
+   the normal steps. A prose reply cut off in a tool step is dropped, not kept
+   as the answer's draft. A malformed reply (`ModelResponseError`) is not
+   asked again: it ends the turn with the error.
+6. **Logs** hold counts and fixed reasons only, never the user's or the
+   model's text: each cut-off with its finish reason and token counts, each
+   refused answer with why, and the turn's total tokens and cost.
 
-**"Delete my data".** `request_data_deletion` makes the answer the fixed
-confirmation question in the user's language, and prepares the fixed "done"
-message in the same language (`AgentAnswer.deletion_confirmation`); the caller
-makes it confirmable only after delivering it (`app.agent.send.send_answer`).
-A successful `confirm_data_deletion` ends the turn at once with that "done"
-message: no model call, translation or other tool runs after the erasure.
+**"Delete my data".** `request_data_deletion` makes the answer the deletion
+question. The model writes it in the user's language, in the answer's
+`deletion` object, together with the button's label and the "done" message;
+the code builds the question from those parts with the real time limit
+(`app.agent.replies.deletion`). It is checked before it can be sent: its
+structure in code, then whether it says the deletion can't be undone and how
+many minutes the user has, by the decision model, with at least
+`DELETION_WORDING_MIN_PROBABILITY`. A question that fails is written again
+within the step limit and is never sent otherwise, so nothing becomes
+confirmable. Only the button's fixed payload confirms, never the words. The
+caller makes the question confirmable only after delivering it
+(`app.agent.send.send_answer`). A successful `confirm_data_deletion` ends the
+turn at once with the "done" message prepared with the question: no model call
+or other tool runs after the erasure.
 
 **Area answers (SAV-42).** When a turn searched an area, `item_ids` may
 only hold items a search found in that area (`ToolOutcome.area_matches`).
@@ -79,21 +103,16 @@ import logging
 import math
 import uuid
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TypeGuard
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent.prompts import AgentPrompts
 from app.agent.replies.answers import AnswerMessages, ResultCard
-from app.agent.replies.messenger import MAX_TEXT_BYTES
-from app.agent.replies.templates import (
-    ReplyWording,
-    ReplyWordingUnavailableError,
-    deletion_confirmation,
-    deletion_done,
-    reply_wording,
-)
+from app.agent.replies.deletion import DeletionWording
+from app.agent.replies.messenger import MAX_QUICK_REPLY_TITLE_CHARACTERS, MAX_TEXT_BYTES
 from app.agent.tools import (
     AvailabilityGap,
     DeletionCompletion,
@@ -107,22 +126,29 @@ from app.agent.tools import (
 )
 from app.config.agent import AgentSettings
 from app.models.base import (
+    Answer,
+    Classifier,
     GenerationRequest,
     GenerationResult,
     Generator,
     Message,
     OutputSchema,
+    TokenUsage,
     ToolDefinition,
+    YesNoAnswer,
+    YesNoQuestion,
 )
-from app.models.errors import SchemaOutputError
+from app.models.errors import OutputTruncatedError, SchemaOutputError
 
 logger = logging.getLogger(__name__)
 
 _ANSWER_SCHEMA_NAME = "answer"
-_WORDING_SCHEMA_NAME = "reply_wording"
-# The built-in wording that a translation starts from.
-_SOURCE_LANGUAGE = "en"
 _SECONDS_PER_MINUTE = 60
+# The decision model's questions about the deletion question, by key.
+_WARNS_IRREVERSIBLE = "warns_irreversible"
+_STATES_TIME_LIMIT = "states_time_limit"
+# Logged when a deletion question was due and the answer had no `deletion` object.
+_MISSING_DELETION = "missing"
 # The finish reason of a reply that hit the output limit.
 _CUT_OFF_FINISH_REASON = "length"
 
@@ -132,11 +158,40 @@ class AgentError(Exception):
 
 
 class AgentStepLimitError(AgentError):
-    """The model used every step without giving a valid answer."""
+    """The model used every step without giving a valid answer.
+
+    Attributes:
+        steps: How many model calls the turn made.
+        cut_offs: How many of them were cut off at the output limit.
+        rejections: Why each refused answer was refused, in order, as fixed
+            reason codes (`AnswerRejection`), never the answer's text.
+    """
+
+    def __init__(self, *, steps: int, cut_offs: int, rejections: Sequence[str]) -> None:
+        """Create the error.
+
+        Args:
+            steps: How many model calls the turn made.
+            cut_offs: How many of them were cut off at the output limit.
+            rejections: The reason code of each refused answer, in order.
+        """
+        super().__init__(f"no valid answer within {steps} steps")
+        self.steps = steps
+        self.cut_offs = cut_offs
+        self.rejections = tuple(rejections)
 
 
-class AgentWordingError(AgentError):
-    """The model gave no usable wording for a language without built-in wording."""
+class AnswerRejection(StrEnum):
+    """Why an answer was sent back to the model; logged, so never the answer's text."""
+
+    MALFORMED = "malformed"
+    UNKNOWN_ITEMS = "unknown_items"
+    MISSING_NOTICE = "missing_notice"
+    OUTCOME_MISMATCH = "outcome_mismatch"
+    OUTSIDE_AREA = "outside_area"
+    TOO_LONG = "too_long"
+    DELETION_WORDING = "deletion_wording"
+    DELETION_UNCLEAR = "deletion_unclear"
 
 
 @dataclass(frozen=True)
@@ -227,6 +282,25 @@ class AnswerOutcome(StrEnum):
     OTHER = "other"
 
 
+class _DeletionParts(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deletes: str
+    warning: str
+    confirm: str
+    button: str
+    done: str
+
+    def wording(self) -> DeletionWording:
+        return DeletionWording(
+            deletes=self.deletes,
+            warning=self.warning,
+            confirm=self.confirm,
+            button=self.button,
+            done=self.done,
+        )
+
+
 class _FinalAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -236,6 +310,7 @@ class _FinalAnswer(BaseModel):
     item_ids: tuple[uuid.UUID, ...]
     extra_item_ids: tuple[uuid.UUID, ...] = ()
     outcome: AnswerOutcome
+    deletion: _DeletionParts | None
 
     def outcome_matches_items(self) -> bool:
         if self.outcome is AnswerOutcome.RESULTS:
@@ -292,22 +367,89 @@ def _answer_schema(max_results: int) -> OutputSchema:
                         "other: anything else, such as a question to the user."
                     ),
                 },
+                "deletion": _DELETION_SCHEMA,
             },
-            "required": ["language", "reply", "notice", "item_ids", "extra_item_ids", "outcome"],
+            "required": [
+                "language",
+                "reply",
+                "notice",
+                "item_ids",
+                "extra_item_ids",
+                "outcome",
+                "deletion",
+            ],
             "additionalProperties": False,
         },
     )
 
 
-_WORDING_SCHEMA = OutputSchema(
-    name=_WORDING_SCHEMA_NAME,
-    schema={
-        "type": "object",
-        "properties": {wording.name: {"type": "string"} for wording in fields(ReplyWording)},
-        "required": [wording.name for wording in fields(ReplyWording)],
-        "additionalProperties": False,
+_DELETION_SCHEMA: dict[str, object] = {
+    "type": ["object", "null"],
+    "description": (
+        "Required when a tool asked for the deletion question; otherwise null. Every part "
+        "is in the user's language and has no digits."
+    ),
+    "properties": {
+        "deletes": {
+            "type": "string",
+            "description": "What is deleted: all saves, their stored media, our "
+            "conversation and the profile.",
+        },
+        "warning": {"type": "string", "description": "One sentence: it can't be undone."},
+        "confirm": {
+            "type": "string",
+            "description": "How to confirm: tap {button} within {minutes} minutes; anything "
+            "else cancels. Write {button} and {minutes} exactly once each.",
+        },
+        "button": {"type": "string", "description": "The confirm button's short label."},
+        "done": {
+            "type": "string",
+            "description": "Sent after the deletion: everything is deleted, and writing "
+            "again starts fresh.",
+        },
     },
-)
+    "required": ["deletes", "warning", "confirm", "button", "done"],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True)
+class _Rejection:
+    """An answer sent back to the model: what to tell it, why, and in which step."""
+
+    prompt: str
+    reason: AnswerRejection
+    needs_tools: bool
+
+
+@dataclass
+class _Usage:
+    """What a turn's text-model calls used, for the logs."""
+
+    calls: int = 0
+    cut_offs: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
+
+    def add(self, usage: TokenUsage | None, cost_usd: float | None) -> None:
+        self.calls += 1
+        if usage is not None:
+            self.prompt_tokens += usage.prompt_tokens or 0
+            self.completion_tokens += usage.completion_tokens or 0
+            self.reasoning_tokens += usage.reasoning_tokens or 0
+        self.cost_usd += cost_usd or 0.0
+
+    def as_log(self) -> dict[str, object]:
+        return {
+            "model_calls": self.calls,
+            "cut_offs": self.cut_offs,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cost_usd": round(self.cost_usd, 6),
+        }
 
 
 @dataclass
@@ -327,6 +469,8 @@ class _Turn:
     notices: set[Notice] = field(default_factory=set)
     availability_gaps: dict[tuple[uuid.UUID, str], AvailabilityGap] = field(default_factory=dict)
     asks_deletion_confirmation: bool = False
+    usage: _Usage = field(default_factory=_Usage)
+    rejections: list[AnswerRejection] = field(default_factory=list)
 
 
 class ResponseAgent:
@@ -336,6 +480,7 @@ class ResponseAgent:
         self,
         *,
         generator: Generator,
+        classifier: Classifier,
         toolbox: Toolbox,
         prompts: AgentPrompts,
         settings: AgentSettings,
@@ -344,11 +489,14 @@ class ResponseAgent:
 
         Args:
             generator: The text model (DeepSeek V4.1 Flash in production).
+            classifier: The decision model, which checks the deletion question.
             toolbox: The tools, bound to each sender in `answer`.
-            prompts: The wording sent to the model.
-            settings: The step limit, the result cap and the reply length.
+            prompts: The wording sent to the models.
+            settings: The step limit, the result cap, the reply length and
+                the deletion question's threshold.
         """
         self._generator = generator
+        self._classifier = classifier
         self._toolbox = toolbox
         self._prompts = prompts
         self._settings = settings
@@ -365,10 +513,8 @@ class ResponseAgent:
 
         Raises:
             AgentStepLimitError: If no valid answer came within `AGENT_MAX_STEPS`
-                (and the one retry of a cut-off answer).
-            AgentWordingError: If the answer's language has no wording and the
-                model gave none that is usable.
-            ModelError: If a model call failed.
+                (and the one retry of a cut-off reply).
+            ModelError: If a model call failed, or a reply was malformed.
             sqlalchemy.exc.SQLAlchemyError: If the database failed behind a tool.
         """
         tools = self._toolbox.for_user(
@@ -401,19 +547,27 @@ class ResponseAgent:
                 result = await self._generator.generate(
                     self._request(messages, definitions, answering=answering)
                 )
-            except SchemaOutputError:
+            except OutputTruncatedError as error:
+                # Any step: the reasoning used the whole limit. Asked again as it was.
+                state.usage.add(error.usage, error.cost_usd)
+                self._log_cut_off("agent_reply_cut_off", step, answering, error)
+                messages.append(Message(role="system", content=self._prompts.reply_cut_off))
+                limit = _first_retry_extends(limit, max_steps, state)
+                continue
+            except SchemaOutputError as error:
                 if not answering:
                     raise
+                state.usage.add(error.usage, error.cost_usd)
                 messages.append(Message(role="system", content=self._answer_cut_off()))
-                if limit == max_steps:
-                    limit += 1
-                logger.warning("agent_answer_cut_off", extra={"step": step})
+                limit = _first_retry_extends(limit, max_steps, state)
+                self._log_cut_off("agent_answer_cut_off", step, answering, error)
                 continue
+            state.usage.add(result.usage, result.cost_usd)
             if result.tool_calls:
                 tool_messages, completion = await self._run_tools(result, state)
                 if completion is not None:
                     answer = _completed_answer(completion)
-                    self._log_answer(step, answer)
+                    self._log_answer(step, answer, state)
                     return answer
                 messages.extend(tool_messages)
                 answering = False
@@ -427,21 +581,32 @@ class ResponseAgent:
                 messages.extend(self._answer_step_messages("" if cut_off else result.text))
                 answering = True
                 continue
-            problem = self._prompts.invalid_answer
-            if final is not None:
-                rejection = self._check_answer(final, state)
-                if rejection is None:
-                    answer = await self._finish(final, state)
-                    self._log_answer(step, answer)
-                    return answer
-                problem = rejection
+            rejection = await self._rejection(final, state)
+            if rejection is None and final is not None:
+                answer = await self._finish(final, state)
+                self._log_answer(step, answer, state)
+                return answer
+            rejection = rejection or self._malformed()
+            state.rejections.append(rejection.reason)
+            logger.info(
+                "agent_answer_rejected", extra={"step": step, "reason": rejection.reason.value}
+            )
             messages.append(Message(role="assistant", content=result.text))
-            messages.append(Message(role="system", content=problem))
-            # A malformed answer is asked for again with the format; any other
-            # problem may need a search, so the model gets the tools back.
-            answering = final is None
-        logger.warning("agent_step_limit_reached", extra={"steps": step})
-        raise AgentStepLimitError(f"no valid answer within {step} steps")
+            messages.append(Message(role="system", content=rejection.prompt))
+            answering = not rejection.needs_tools
+        logger.warning(
+            "agent_step_limit_reached",
+            extra={
+                "steps": step,
+                "rejections": [reason.value for reason in state.rejections],
+                **state.usage.as_log(),
+            },
+        )
+        raise AgentStepLimitError(
+            steps=step,
+            cut_offs=state.usage.cut_offs,
+            rejections=[reason.value for reason in state.rejections],
+        )
 
     def _request(
         self,
@@ -461,6 +626,7 @@ class ResponseAgent:
             tools=definitions,
             tool_choice="none" if answering else "auto",
             max_output_tokens=self._settings.agent_max_output_tokens,
+            reasoning_max_tokens=self._settings.agent_reasoning_max_tokens or None,
         )
 
     def _answer_cut_off(self) -> str:
@@ -539,96 +705,170 @@ class ResponseAgent:
             )
         return messages, None
 
-    def _check_answer(self, final: _FinalAnswer, state: _Turn) -> str | None:
+    async def _rejection(self, final: _FinalAnswer | None, state: _Turn) -> _Rejection | None:
+        """Check an answer; return why it is sent back, or `None` if it can be sent."""
+        if final is None:
+            return self._malformed()
+        rejection = self._check_answer(final, state)
+        if rejection is None and state.asks_deletion_confirmation:
+            rejection = await self._check_deletion(final)
+        return rejection
+
+    def _malformed(self) -> _Rejection:
+        return _Rejection(
+            self._prompts.invalid_answer, AnswerRejection.MALFORMED, needs_tools=False
+        )
+
+    def _check_answer(self, final: _FinalAnswer, state: _Turn) -> _Rejection | None:
         """Check a well-formed final answer; return what to tell the model, or `None` if valid."""
         if not set(final.item_ids) | set(final.extra_item_ids) <= state.allowed_item_ids:
-            return self._prompts.unknown_items
+            return _Rejection(
+                self._prompts.unknown_items, AnswerRejection.UNKNOWN_ITEMS, needs_tools=True
+            )
         outside_area = _outside_area(final.item_ids, state)
         if outside_area:
-            return self._prompts.outside_area.format(
-                item_ids=", ".join(str(item_id) for item_id in outside_area)
+            return _Rejection(
+                self._prompts.outside_area.format(
+                    item_ids=", ".join(str(item_id) for item_id in outside_area)
+                ),
+                AnswerRejection.OUTSIDE_AREA,
+                needs_tools=False,
             )
         if state.notices and not (final.notice or "").strip():
-            return self._prompts.missing_notice
+            return _Rejection(
+                self._prompts.missing_notice, AnswerRejection.MISSING_NOTICE, needs_tools=False
+            )
         # The deletion question replaces the reply, so what it claims is never sent.
         if not state.asks_deletion_confirmation and not final.outcome_matches_items():
-            return self._prompts.outcome_mismatch
+            return _Rejection(
+                self._prompts.outcome_mismatch, AnswerRejection.OUTCOME_MISMATCH, needs_tools=True
+            )
         if len(final.intro().encode()) > MAX_TEXT_BYTES:
-            return self._prompts.answer_too_long.format(max_bytes=MAX_TEXT_BYTES)
+            return _Rejection(
+                self._prompts.answer_too_long.format(max_bytes=MAX_TEXT_BYTES),
+                AnswerRejection.TOO_LONG,
+                needs_tools=False,
+            )
         return None
 
+    async def _check_deletion(self, final: _FinalAnswer) -> _Rejection | None:
+        """Check the deletion question: its structure in code, then its meaning.
+
+        Raises:
+            ModelError: If the decision model failed; no question is sent then.
+        """
+        minutes = self._confirm_minutes()
+        wording = final.deletion.wording() if final.deletion is not None else None
+        problem = _MISSING_DELETION if wording is None else wording.problem(minutes)
+        if wording is None or problem is not None:
+            logger.info("agent_deletion_wording_refused", extra={"problem": problem})
+            return _Rejection(
+                self._prompts.deletion_wording_invalid.format(
+                    max_characters=MAX_QUICK_REPLY_TITLE_CHARACTERS
+                ),
+                AnswerRejection.DELETION_WORDING,
+                needs_tools=False,
+            )
+        if await self._deletion_question_is_clear(wording.question_text(minutes), minutes):
+            return None
+        return _Rejection(
+            self._prompts.deletion_wording_unclear.format(minutes=minutes),
+            AnswerRejection.DELETION_UNCLEAR,
+            needs_tools=False,
+        )
+
+    async def _deletion_question_is_clear(self, question: str, minutes: int) -> bool:
+        """Ask the decision model whether the question warns and states the real time limit."""
+        result = await self._classifier.decide(
+            [question],
+            [
+                YesNoQuestion(
+                    key=_WARNS_IRREVERSIBLE, instructions=self._prompts.deletion_warning_check
+                ),
+                YesNoQuestion(
+                    key=_STATES_TIME_LIMIT,
+                    instructions=self._prompts.deletion_time_limit_check.format(minutes=minutes),
+                ),
+            ],
+        )
+        answers = {
+            key: result.answers.get(key) for key in (_WARNS_IRREVERSIBLE, _STATES_TIME_LIMIT)
+        }
+        # A check the model did not answer refuses the question, whatever the threshold.
+        unanswered = sorted(key for key, answer in answers.items() if not _is_yes_no(answer))
+        probabilities = {
+            key: answer.probability_yes for key, answer in answers.items() if _is_yes_no(answer)
+        }
+        threshold = self._settings.deletion_wording_min_probability
+        clear = not unanswered and all(p >= threshold for p in probabilities.values())
+        # Probabilities only: the question itself is the model's text.
+        logger.info(
+            "agent_deletion_wording_checked",
+            extra={**probabilities, "unanswered": unanswered, "clear": clear},
+        )
+        return clear
+
     async def _finish(self, final: _FinalAnswer, state: _Turn) -> AgentAnswer:
-        if state.asks_deletion_confirmation:
-            return await self._deletion_question(final.language)
+        if state.asks_deletion_confirmation and final.deletion is not None:
+            return self._deletion_question(final.language, final.deletion.wording())
         cards = await state.tools.result_cards((*final.item_ids, *final.extra_item_ids))
         listed = set(final.item_ids)
         matches = [card for card in cards if card.item_id in listed]
         extras = [card for card in cards if card.item_id not in listed]
         cap = self._settings.agent_max_results_per_answer
         shown = (*matches[:cap], *extras[: max(cap - len(matches), 0)])
-        wording = await self._wording(final.language) if shown else None
         searches = (tuple(state.searches) or state.previous_searches) if cards else ()
         return AgentAnswer(
             language=final.language,
-            messages=AnswerMessages(intro=final.intro(), results=shown, wording=wording),
+            messages=AnswerMessages(intro=final.intro(), results=shown),
             notices=frozenset(state.notices),
             more_item_ids=_more_item_ids(shown, matches, state),
             availability_gaps=tuple(state.availability_gaps.values()),
             searches=searches,
         )
 
-    async def _deletion_question(self, language: str) -> AgentAnswer:
-        """Ask the fixed deletion question, and prepare the "done" message in the same words."""
-        wording = await self._wording(language)
-        minutes = math.ceil(self._settings.data_deletion_confirm_seconds / _SECONDS_PER_MINUTE)
-        question = deletion_confirmation(minutes, wording)
+    def _deletion_question(self, language: str, wording: DeletionWording) -> AgentAnswer:
+        """Ask the model's deletion question, and keep its "done" message for after the erasure."""
+        question = wording.question(self._confirm_minutes())
         return AgentAnswer(
             language=language,
             messages=AnswerMessages(
-                intro=question.text,
-                results=(),
-                wording=wording,
-                intro_quick_replies=question.quick_replies,
+                intro=question.text, results=(), intro_quick_replies=question.quick_replies
             ),
             notices=frozenset(),
             more_item_ids=(),
             availability_gaps=(),
             deletion_confirmation=DeletionConfirmation(
-                language=language, done_text=deletion_done(wording).text
+                language=language, done_text=wording.done_text()
             ),
         )
 
-    async def _wording(self, language: str) -> ReplyWording:
-        """Return the bot's fixed words in the answer's language, built in or translated."""
-        try:
-            return reply_wording(language)
-        except ReplyWordingUnavailableError:
-            pass
-        source = asdict(reply_wording(_SOURCE_LANGUAGE))
-        result = await self._generator.generate(
-            GenerationRequest(
-                messages=[
-                    Message(role="system", content=self._prompts.wording_request),
-                    Message(
-                        role="user",
-                        content=json.dumps(
-                            {"language": language, "wording": source}, ensure_ascii=False
-                        ),
-                    ),
-                ],
-                output_schema=_WORDING_SCHEMA,
-                max_output_tokens=self._settings.agent_max_output_tokens,
-            )
-        )
-        structured = result.structured
-        if structured is None:
-            raise AgentWordingError(f"no wording was given for language {language!r}")
-        try:
-            return ReplyWording(**{name: str(value) for name, value in structured.items()})
-        except (TypeError, ValueError) as error:
-            raise AgentWordingError(f"unusable wording for language {language!r}") from error
+    def _confirm_minutes(self) -> int:
+        return math.ceil(self._settings.data_deletion_confirm_seconds / _SECONDS_PER_MINUTE)
 
-    def _log_answer(self, steps: int, answer: AgentAnswer) -> None:
+    def _log_cut_off(
+        self,
+        event: str,
+        step: int,
+        answering: bool,
+        error: OutputTruncatedError | SchemaOutputError,
+    ) -> None:
+        """Log a cut-off reply with its finish reason and counts; never its text."""
+        usage = error.usage
+        logger.warning(
+            event,
+            extra={
+                "step": step,
+                "answer_step": answering,
+                "finish_reason": error.finish_reason,
+                "completion_tokens": usage.completion_tokens if usage else None,
+                "reasoning_tokens": usage.reasoning_tokens if usage else None,
+                "max_output_tokens": self._settings.agent_max_output_tokens,
+                "reasoning_max_tokens": self._settings.agent_reasoning_max_tokens,
+            },
+        )
+
+    def _log_answer(self, steps: int, answer: AgentAnswer, state: _Turn) -> None:
         # Counts and names only: a turn can end with the user deleted (record 0015).
         logger.info(
             "agent_answered",
@@ -639,8 +879,21 @@ class ResponseAgent:
                 "more_results": len(answer.more_item_ids),
                 "notices": sorted(answer.notices),
                 "language": answer.language,
+                "rejections": [reason.value for reason in state.rejections],
+                **state.usage.as_log(),
             },
         )
+
+
+def _first_retry_extends(limit: int, max_steps: int, state: _Turn) -> int:
+    """Count a cut-off; the turn's first one gets one call beyond the step limit."""
+    state.usage.cut_offs += 1
+    return limit + 1 if limit == max_steps else limit
+
+
+def _is_yes_no(answer: Answer | None) -> TypeGuard[YesNoAnswer]:
+    """Tell whether the decision model answered a yes/no question at all."""
+    return isinstance(answer, YesNoAnswer)
 
 
 def _unshown(turn: AgentTurn) -> tuple[uuid.UUID, ...]:
@@ -727,7 +980,7 @@ def _completed_answer(completion: DeletionCompletion) -> AgentAnswer:
     """End a turn in which the user's data was deleted, with the prepared "done" message."""
     return AgentAnswer(
         language=completion.language,
-        messages=AnswerMessages(intro=completion.done_text, results=(), wording=None),
+        messages=AnswerMessages(intro=completion.done_text, results=()),
         notices=frozenset(),
         more_item_ids=(),
         availability_gaps=(),

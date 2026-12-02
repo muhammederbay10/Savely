@@ -20,6 +20,12 @@ The intro can quote a message too (`intro_reply_to_message_id`), e.g. the
 collection confirmation the chat worker sends about one save. It goes through
 `app.agent.replies.quoting`: a refused quote is sent once without it.
 
+A result line holds no words of its own, in any language: its number, the
+item's name and area, and the link, all from the tools (an item with no name
+shows no category instead, because categories are stored in English), joined by the
+templates' `SEPARATOR` (decision record 0020). What the bot says about the
+results is in the intro, which the response agent writes in the user's language.
+
 When the reply window has closed, nothing more is sent. Any other messenger
 error (throttled, unreachable, delivery unknown) is raised; it is never retried
 here as another step, so a message that may have been delivered is not sent
@@ -40,7 +46,7 @@ from app.agent.replies.messenger import (
     SendStatus,
 )
 from app.agent.replies.quoting import QuoteOutcome, send_quoting
-from app.agent.replies.templates import ReplyWording, ResultLine, result_reply
+from app.agent.replies.templates import SEPARATOR
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +66,51 @@ class Messenger(Protocol):
 
 
 @dataclass(frozen=True)
+class ResultLine:
+    """One search result, sent as its own message.
+
+    Attributes:
+        position: The result's number, starting at 1.
+        total: How many results the answer shows.
+        name: The item's name, e.g. "Kronotrop"; `None` for an item with no
+            name yet (e.g. one that is still being indexed).
+        area: Where it is, e.g. "Beşiktaş", for places.
+        link: A link to show, e.g. a Maps, TMDB or post link.
+    """
+
+    position: int
+    total: int
+    name: str | None = field(repr=False)
+    area: str | None = field(default=None, repr=False)
+    link: str | None = None
+
+
+def result_reply(line: ResultLine, reply_to_message_id: str | None) -> OutgoingMessage:
+    """Build the message for one search result.
+
+    When the item has a message id, the message replies to it, so Instagram
+    shows the saved reel above the line (decision record 0004).
+
+    Args:
+        line: The result to show.
+        reply_to_message_id: The item's `source_message_id`, or `None` when it
+            has none (e.g. an imported item); then put the post link in `line.link`.
+
+    Returns:
+        E.g. "1/3 · Kronotrop · Beşiktaş · https://maps…", as a reply to the
+        saved reel.
+
+    Raises:
+        ValueError: If `position` is not between 1 and `total`.
+    """
+    if not 1 <= line.position <= line.total:
+        raise ValueError("position must be between 1 and total")
+    parts = [f"{line.position}/{line.total}"]
+    parts.extend(part for part in (line.name, line.area, line.link) if part is not None)
+    return OutgoingMessage(text=SEPARATOR.join(parts), reply_to_message_id=reply_to_message_id)
+
+
+@dataclass(frozen=True)
 class ResultCard:
     """What a reply needs to show one saved item.
 
@@ -68,6 +119,7 @@ class ResultCard:
         names: The names of the real things it is about, e.g. ("Kronotrop",);
             several for a list post, none when nothing was resolved.
         label: What to call it without a name, e.g. its open category "car review".
+            Shown to the model, never in the result line: it is in English.
         area: Where it is, for places, e.g. "Beşiktaş".
         link: The Maps or TMDB link of the real thing, when the resolver stored one.
         post_url: The link to the original post, when the item has one.
@@ -90,15 +142,14 @@ class AnswerMessages:
     Attributes:
         intro: The intro, in the user's language, written by the response agent.
         results: The items to show, in order, already capped.
-        wording: The bot's own words in the user's language.
-        intro_quick_replies: Buttons under the intro, e.g. "Yes, delete".
+        intro_quick_replies: Buttons under the intro, e.g. the deletion
+            question's button.
         intro_reply_to_message_id: The message the intro quotes, e.g. the share
             a collection confirmation is about; `None` for a plain intro.
     """
 
     intro: str = field(repr=False)
     results: tuple[ResultCard, ...]
-    wording: ReplyWording | None
     intro_quick_replies: tuple[QuickReply, ...] = ()
     intro_reply_to_message_id: str | None = field(default=None, repr=False)
 
@@ -159,12 +210,9 @@ class AnswerSender:
             How many messages were sent, and whether the window closed.
 
         Raises:
-            ValueError: If there are results but no wording to show them with.
             MessengerRequestError: If Meta refused every step of a result, or the intro.
             MessengerError: Any other failure to send; it is not retried here.
         """
-        if answer.results and answer.wording is None:
-            raise ValueError("results need the bot's wording in the user's language")
         sent = 0
         fallbacks = 0
         try:
@@ -175,7 +223,7 @@ class AnswerSender:
                     position=position, total=len(answer.results), name=_name(card), area=card.area
                 )
                 steps_taken = await self._send_result(
-                    recipient_id, card, line, answer.wording, last_user_message_at
+                    recipient_id, card, line, last_user_message_at
                 )
                 sent += 1
                 fallbacks += steps_taken > 1
@@ -202,15 +250,12 @@ class AnswerSender:
         recipient_id: str,
         card: ResultCard,
         line: ResultLine,
-        wording: ReplyWording | None,
         last_user_message_at: datetime,
     ) -> int:
         """Send one result through its steps; return how many steps it took."""
-        if wording is None:
-            raise ValueError("results need the bot's wording in the user's language")
         steps = _steps(card)
         for number, step in enumerate(steps, start=1):
-            message = result_reply(replace(line, link=step.link), step.reply_to, wording)
+            message = result_reply(replace(line, link=step.link), step.reply_to)
             try:
                 await self._send_one(recipient_id, message, last_user_message_at)
             except MessengerRequestError as error:
@@ -237,9 +282,9 @@ class AnswerSender:
 
 
 def _name(card: ResultCard) -> str | None:
-    if card.names:
-        return NAME_SEPARATOR.join(card.names)
-    return card.label
+    # No fallback to `card.label`: it is the item's open category, stored in
+    # English, and the line must have no words of its own (record 0020).
+    return NAME_SEPARATOR.join(card.names) if card.names else None
 
 
 def _steps(card: ResultCard) -> list[_Step]:

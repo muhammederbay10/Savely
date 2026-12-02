@@ -15,12 +15,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.agent import AnswerOutcome, ResponseAgent
 from app.agent.deletion_requests import DeletionRequests, PendingDeletion
 from app.agent.prompts import AGENT_PROMPTS
+from app.agent.replies.deletion import DeletionWording
 from app.agent.search.retrieval import HybridRetriever
 from app.agent.tools import Toolbox
 from app.config.agent import AgentSettings
 from app.db.deletion import UserDataEraser, UserDataOutsidePostgres
-from app.models.base import GenerationRequest, GenerationResult, Generator, ToolCall
-from app.models.errors import ModelError, SchemaOutputError
+from app.models.base import (
+    Answer,
+    GenerationRequest,
+    GenerationResult,
+    Generator,
+    TokenUsage,
+    ToolCall,
+    YesNoAnswer,
+)
+from app.models.errors import ModelError, OutputTruncatedError, SchemaOutputError
 from app.models.fakes import FakeEmbedder, FakeGenerator
 from app.pipeline.vocabulary.corrections import ItemCorrection
 from app.pipeline.vocabulary.normalize import Normalizer
@@ -35,7 +44,14 @@ TEXT_MODEL = "fake/text"
 MAX_STEPS = 5
 MAX_RESULTS = 5
 CONFIRM_SECONDS = 600
+CONFIRM_MINUTES = CONFIRM_SECONDS // 60
 REVIEW_MIN_USERS = 2
+OUTPUT_TOKENS = 400
+REASONING_TOKENS = 150
+DELETION_WORDING_MIN_PROBABILITY = 0.8
+# The decision model's questions about the deletion question (`app.agent.agent`).
+WARNS_IRREVERSIBLE = "warns_irreversible"
+STATES_TIME_LIMIT = "states_time_limit"
 TURN_TIME = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 
 
@@ -78,13 +94,15 @@ class MemoryDeletionRequests(DeletionRequests):
         return self.requests.pop(user_id)
 
 
-def agent_settings(**overrides: int) -> AgentSettings:
-    values = {
+def agent_settings(**overrides: float) -> AgentSettings:
+    values: dict[str, float] = {
         "agent_max_steps": MAX_STEPS,
         "agent_max_results_per_answer": MAX_RESULTS,
-        "agent_max_output_tokens": 400,
+        "agent_max_output_tokens": OUTPUT_TOKENS,
+        "agent_reasoning_max_tokens": REASONING_TOKENS,
         "vocab_alias_review_min_users": REVIEW_MIN_USERS,
         "data_deletion_confirm_seconds": CONFIRM_SECONDS,
+        "deletion_wording_min_probability": DELETION_WORDING_MIN_PROBABILITY,
     }
     return AgentSettings(_env_file=None, **{**values, **overrides})  # type: ignore[arg-type]
 
@@ -109,6 +127,7 @@ def final_answer(
     item_ids: Sequence[uuid.UUID] = (),
     notice: str | None = None,
     outcome: AnswerOutcome | None = None,
+    deletion: Mapping[str, str] | None = None,
 ) -> GenerationResult:
     """A model reply with the final answer.
 
@@ -123,8 +142,53 @@ def final_answer(
         "notice": notice,
         "item_ids": [str(item_id) for item_id in item_ids],
         "outcome": outcome.value,
+        "deletion": None if deletion is None else dict(deletion),
     }
     return structured_reply(structured)
+
+
+def deletion_parts(language: str) -> dict[str, str]:
+    """The deletion question's parts as the model writes them in `language`; all synthetic."""
+    return {
+        "deletes": f"{language}: all your saves, their media, our chat and your profile go.",
+        "warning": f"{language}: this can't be undone.",
+        "confirm": f"{language}: tap «{{button}}» within {{minutes}} minutes; else it stops.",
+        "button": f"{language}: yes, delete",
+        "done": f"{language}: everything is deleted; write again to start fresh.",
+    }
+
+
+def deletion_answer(language: str, **changed: str) -> GenerationResult:
+    """The model's final answer after `request_data_deletion`, with its deletion question."""
+    return final_answer(
+        language, f"{language}: …", deletion={**deletion_parts(language), **changed}
+    )
+
+
+def deletion_wording(language: str) -> DeletionWording:
+    """`deletion_parts` as the agent reads them."""
+    return DeletionWording(**deletion_parts(language))
+
+
+def reasoning_exhausted() -> OutputTruncatedError:
+    """What the client raises when the hidden reasoning used the whole output limit."""
+    return OutputTruncatedError(
+        operation="generate",
+        model=TEXT_MODEL,
+        finish_reason="length",
+        usage=TokenUsage(
+            prompt_tokens=900, completion_tokens=OUTPUT_TOKENS, reasoning_tokens=OUTPUT_TOKENS
+        ),
+        cost_usd=0.0002,
+    )
+
+
+def clear_deletion_wording(probability: float = 0.95) -> dict[str, Answer]:
+    """The decision model's answers that find the warning and the time limit."""
+    return {
+        WARNS_IRREVERSIBLE: YesNoAnswer(probability_yes=probability, confidence=None),
+        STATES_TIME_LIMIT: YesNoAnswer(probability_yes=probability, confidence=None),
+    }
 
 
 def text_reply(text: str, finish_reason: str = "stop") -> GenerationResult:
@@ -143,6 +207,18 @@ def cut_off_answer() -> SchemaOutputError:
     )
 
 
+def partial_json_cut_off() -> SchemaOutputError:
+    """What the client raises when the answer's JSON was cut off at the limit, with its counts."""
+    return SchemaOutputError(
+        f"generate with {TEXT_MODEL} did not return a JSON object for schema 'answer'",
+        operation="generate",
+        model=TEXT_MODEL,
+        finish_reason="length",
+        usage=TokenUsage(prompt_tokens=700, completion_tokens=OUTPUT_TOKENS, reasoning_tokens=250),
+        cost_usd=0.0003,
+    )
+
+
 def structured_reply(structured: Mapping[str, object]) -> GenerationResult:
     return GenerationResult(
         text=json.dumps(structured, ensure_ascii=False),
@@ -151,28 +227,6 @@ def structured_reply(structured: Mapping[str, object]) -> GenerationResult:
         finish_reason="stop",
         model=TEXT_MODEL,
     )
-
-
-def translated_wording(language: str, separator: str = ", ") -> dict[str, str]:
-    """What the model answers when asked for the bot's fixed words in `language`."""
-    return {
-        "saved_named": "«{item}»",
-        "saved_as": "«{category}»",
-        "in_collection": "«{collection}»",
-        "saved_to": f"{language}: «{{collection}}»",
-        "streaming_on": "{platforms}",
-        "which_one": f"{language}: which one?",
-        "none_of_these": f"{language}: none",
-        "import_progress": "{done}/{total}",
-        "import_progress_with_counts": "{done}/{total} {counts}",
-        "error": f"{language}: error",
-        "open_now": f"{language}: open",
-        "closed_now": f"{language}: closed",
-        "list_separator": separator,
-        "deletion_confirmation": f"{language}: delete everything? yes within {{minutes}} min",
-        "delete_button": f"{language}: yes, delete",
-        "deletion_done": f"{language}: everything deleted",
-    }
 
 
 def tool_results(request: GenerationRequest) -> list[dict[str, object]]:
@@ -200,11 +254,16 @@ def build_agent(
     outside_postgres: Sequence[UserDataOutsidePostgres] = (),
     clock: Callable[[], datetime] | None = None,
     wrap_generator: Callable[[FakeGenerator], Generator] | None = None,
-    **settings: int,
+    settings_object: AgentSettings | None = None,
+    **settings: float,
 ) -> AgentUnderTest:
-    """The agent with real tools on the test database and a scripted text model."""
+    """The agent with real tools on the test database and a scripted text model.
+
+    The decision model finds every deletion question clear unless the test
+    passes a `classifier` of its own.
+    """
     generator = FakeGenerator(script)
-    vocabulary_classifier = classifier or ScriptedClassifier()
+    vocabulary_classifier = classifier or ScriptedClassifier(extra_answers=clear_deletion_wording())
     toolbox = build_toolbox(
         sessions,
         retriever=retriever or build_retriever(),
@@ -215,9 +274,10 @@ def build_agent(
     )
     agent = ResponseAgent(
         generator=wrap_generator(generator) if wrap_generator else generator,
+        classifier=vocabulary_classifier,
         toolbox=toolbox,
         prompts=AGENT_PROMPTS,
-        settings=agent_settings(**settings),
+        settings=settings_object or agent_settings(**settings),
     )
     return AgentUnderTest(
         agent=agent, generator=generator, classifier=vocabulary_classifier, toolbox=toolbox

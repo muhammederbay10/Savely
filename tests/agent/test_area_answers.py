@@ -118,6 +118,7 @@ def _answer(
             "item_ids": [str(item_id) for item_id in item_ids],
             "extra_item_ids": [str(item_id) for item_id in extra_item_ids],
             "outcome": outcome.value,
+            "deletion": None,
         }
     )
 

@@ -21,19 +21,20 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.agent import AgentAnswer, AgentTurn
 from app.agent.chat import ChatOutcome
 from app.agent.replies.answers import AnswerMessages, DeliveryReport
-from app.agent.replies.templates import (
-    DELETION_CONFIRM_PAYLOAD,
-    deletion_confirmation,
-    deletion_done,
-    reply_wording,
-)
+from app.agent.replies.deletion import DELETION_CONFIRM_PAYLOAD
 from app.agent.tools import (
     CONFIRM_DATA_DELETION_TOOL,
     REQUEST_DATA_DELETION_TOOL,
     SEARCH_ITEMS_TOOL,
 )
 from app.db.session import create_engine, create_session_factory
-from tests.agent.agent_support import CONFIRM_SECONDS, final_answer, tool_calls
+from tests.agent.agent_support import (
+    CONFIRM_MINUTES,
+    deletion_answer,
+    deletion_wording,
+    final_answer,
+    tool_calls,
+)
 from tests.agent.chat_support import (
     ChatStores,
     ChatUnderTest,
@@ -48,8 +49,8 @@ from tests.redis_inspection import all_stored_bytes
 SENDER_ID = "1000000000000193"
 REQUEST = tool_calls((REQUEST_DATA_DELETION_TOOL, {}))
 CONFIRM = tool_calls((CONFIRM_DATA_DELETION_TOOL, {}))
-QUESTION = deletion_confirmation(CONFIRM_SECONDS // 60, reply_wording("en")).text
-DONE = deletion_done(reply_wording("en")).text
+QUESTION = deletion_wording("en").question_text(CONFIRM_MINUTES)
+DONE = deletion_wording("en").done_text()
 # How long the deletion is given to finish while an answer is being sent. It
 # never finishes then, so this only bounds how long the test waits.
 BLOCKED_SECONDS = 1.0
@@ -102,7 +103,7 @@ async def test_an_answer_ready_before_a_deletion_is_neither_sent_nor_stored_afte
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
     ordinary = build_chat(chat_stores, [final_answer("en", "A stale answer.")])
-    deleting = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    deleting = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     question = await chat_stores.send_text(user_id, "synthetic stale question")
     pause = Pause()
     answer = ordinary.agent.agent.answer
@@ -131,7 +132,7 @@ async def test_a_deletion_waits_for_an_answer_being_sent_and_then_erases_it(
 ) -> None:
     user_id = await chat_stores.new_user(SENDER_ID)
     ordinary = build_chat(chat_stores, [final_answer("en", "Sent before the deletion.")])
-    deleting = build_chat(chat_stores, [REQUEST, final_answer("en", "…"), CONFIRM])
+    deleting = build_chat(chat_stores, [REQUEST, deletion_answer("en"), CONFIRM])
     question = await chat_stores.send_text(user_id, "synthetic stale question")
     pause = Pause()
     send = ordinary.sender.send

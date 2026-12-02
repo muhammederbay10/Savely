@@ -21,6 +21,7 @@ from app.agent.tools import REQUEST_DATA_DELETION_TOOL, SEARCH_ITEMS_TOOL
 from app.models.base import GenerationRequest
 from tests.agent.agent_support import (
     build_agent,
+    deletion_parts,
     final_answer,
     structured_reply,
     text_reply,
@@ -217,7 +218,13 @@ async def test_the_deletion_question_replaces_the_reply_whatever_its_outcome(
         session_factory,
         [
             tool_calls((REQUEST_DATA_DELETION_TOOL, {})),
-            final_answer("en", "Deleting.", [], outcome=AnswerOutcome.RESULTS),
+            final_answer(
+                "en",
+                "Deleting.",
+                [],
+                outcome=AnswerOutcome.RESULTS,
+                deletion=deletion_parts("en"),
+            ),
         ],
     )
 

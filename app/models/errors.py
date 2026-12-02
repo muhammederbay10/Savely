@@ -12,13 +12,14 @@ and messages, and a provider's own error text can quote its input back.
     ├── ModelUnavailableError          timeouts and server errors after every attempt
     │   └── ProviderRouteUnavailableError  the pinned provider cannot serve the call
     ├── ModelResponseError             an answer arrived but was unusable
+    │   ├── OutputTruncatedError       the output limit was reached before any text or tool call
     │   ├── SchemaOutputError          the reply was not the JSON that was asked for
     │   ├── EmbeddingDimensionError    a vector had the wrong size
     │   └── ProviderPinViolationError  no proof that the pinned provider alone answered
     └── TranscriptionFailedError       no transcription model produced a transcript
 """
 
-from app.models.base import TranscriptionAttempt
+from app.models.base import TokenUsage, TranscriptionAttempt
 
 
 class ModelError(Exception):
@@ -114,8 +115,82 @@ class ModelResponseError(ModelError):
     """A response arrived, but it was not usable."""
 
 
+class OutputTruncatedError(ModelResponseError):
+    """The reply hit the output limit before it had any text or tool call.
+
+    A reasoning model counts its hidden reasoning in the output limit, so it
+    can spend all of it thinking (SAV-55). Unlike a malformed reply, asking
+    again can help.
+
+    Attributes:
+        finish_reason: Why the model stopped, as reported (`length`).
+        usage: The tokens the call used; `None` if not reported.
+        cost_usd: What the provider charged for the call; `None` if not reported.
+    """
+
+    def __init__(
+        self,
+        *,
+        operation: str,
+        model: str,
+        finish_reason: str,
+        usage: TokenUsage | None,
+        cost_usd: float | None,
+    ) -> None:
+        """Create the error.
+
+        Args:
+            operation: The interface method that failed.
+            model: The configured id of the model that was called.
+            finish_reason: Why the model stopped.
+            usage: The tokens the call used, if reported.
+            cost_usd: What the call cost, if reported.
+        """
+        super().__init__(
+            f"{operation} with {model} reached the output limit before any text or tool call "
+            f"(finish reason '{finish_reason}')",
+            operation=operation,
+            model=model,
+        )
+        self.finish_reason = finish_reason
+        self.usage = usage
+        self.cost_usd = cost_usd
+
+
 class SchemaOutputError(ModelResponseError):
-    """The model was asked for a JSON object and returned something else."""
+    """The model was asked for a JSON object and returned something else.
+
+    Attributes:
+        finish_reason: Why the model stopped, when the reply said; `length`
+            means the JSON was cut off at the output limit.
+        usage: The tokens the call used; `None` if not reported.
+        cost_usd: What the provider charged for the call; `None` if not reported.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str,
+        model: str,
+        finish_reason: str | None = None,
+        usage: TokenUsage | None = None,
+        cost_usd: float | None = None,
+    ) -> None:
+        """Create the error.
+
+        Args:
+            message: What went wrong, without the reply's content.
+            operation: The interface method that failed.
+            model: The configured id of the model that was called.
+            finish_reason: Why the model stopped, if known.
+            usage: The tokens the call used, if reported.
+            cost_usd: What the call cost, if reported.
+        """
+        super().__init__(message, operation=operation, model=model)
+        self.finish_reason = finish_reason
+        self.usage = usage
+        self.cost_usd = cost_usd
 
 
 class EmbeddingDimensionError(ModelResponseError):

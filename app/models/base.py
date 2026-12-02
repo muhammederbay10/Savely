@@ -367,8 +367,11 @@ class GenerationRequest:
         tool_choice: `auto` lets the model decide, `none` forbids tool calls,
             `required` forces one. Only used when `tools` is not empty.
         max_output_tokens: An upper limit on the reply's length; `None` leaves
-            it to the model.
+            it to the model. A reasoning model counts its hidden reasoning in it.
         temperature: Sampling temperature; `None` leaves it to the model.
+        reasoning_max_tokens: The most tokens a reasoning model may spend on
+            hidden reasoning, so some of `max_output_tokens` is left for the
+            reply; `None` leaves it to the model.
     """
 
     messages: Sequence[Message]
@@ -377,6 +380,24 @@ class GenerationRequest:
     tool_choice: ToolChoice = "auto"
     max_output_tokens: int | None = None
     temperature: float | None = None
+    reasoning_max_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """How many tokens one call used, as the provider reported them.
+
+    Attributes:
+        prompt_tokens: Tokens read; `None` if not reported.
+        completion_tokens: Tokens written, hidden reasoning included; `None`
+            if not reported.
+        reasoning_tokens: The part of `completion_tokens` spent on hidden
+            reasoning; `None` if not reported.
+    """
+
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    reasoning_tokens: int | None
 
 
 @dataclass(frozen=True)
@@ -397,6 +418,7 @@ class GenerationResult:
             routing metadata names it; `None` if the metadata does not name
             exactly one. For a pinned model it is always the verified provider.
         cost_usd: What the provider charged for the call; `None` if not reported.
+        usage: The tokens the call used; `None` if not reported.
     """
 
     text: str = field(repr=False)
@@ -406,6 +428,7 @@ class GenerationResult:
     model: str
     provider: str | None = None
     cost_usd: float | None = None
+    usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True)

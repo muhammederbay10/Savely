@@ -1,0 +1,51 @@
+{
+  "id": "gen-synthetic-0007",
+  "model": "deepseek/deepseek-v4.1-flash",
+  "object": "chat.completion",
+  "created": 1796126400,
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "length",
+      "native_finish_reason": "length",
+      "message": {
+        "role": "assistant",
+        "content": null
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2310,
+    "completion_tokens": 600,
+    "total_tokens": 2910,
+    "completion_tokens_details": {
+      "reasoning_tokens": 600
+    },
+    "cost": 0.000412
+  },
+  "openrouter_metadata": {
+    "requested": "deepseek/deepseek-v4.1-flash",
+    "strategy": "direct",
+    "region": "iad",
+    "summary": "available=1, selected=CoreWeave",
+    "attempt": 1,
+    "is_byok": false,
+    "endpoints": {
+      "total": 1,
+      "available": [
+        {
+          "provider": "CoreWeave",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "selected": true
+        }
+      ]
+    },
+    "attempts": [
+      {
+        "provider": "CoreWeave",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "status": 200
+      }
+    ]
+  }
+}

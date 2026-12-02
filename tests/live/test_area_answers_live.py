@@ -176,6 +176,7 @@ def _build_agent(
     )
     return ResponseAgent(
         generator=model,
+        classifier=clients.classifier,
         toolbox=toolbox,
         prompts=AGENT_PROMPTS,
         settings=env_example_agent_settings(),

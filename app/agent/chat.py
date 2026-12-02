@@ -47,7 +47,11 @@ failure there that may pass later (a model outage, the deadline, Redis or the
 database) raises `RetryLaterError`, and the worker tries the job again; on the
 last try the bot sends its error message instead. A failure that would happen
 again (a rejected request, an unusable answer) sends the error message at
-once. A deletion request is used up by the first try that ran the agent, so a
+once. The error message is the one fixed line of the chat, in English
+(`EMERGENCY_ERROR_TEXT`): it is sent when the model itself failed, so the model
+can't write it (decision record 0020). The log says why, with fixed reasons
+and counts only (`failure_details`), never the user's or the model's text. A
+deletion request is used up by the first try that ran the agent, so a
 "Yes, delete" tap that hits a failure deletes nothing: the user asks again.
 
 **Never sent twice, always stored.** Right before sending, the job marks the
@@ -84,15 +88,21 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.adapters.base import ChatMessage
-from app.agent.agent import AgentAnswer, AgentError, AgentTurn, ResponseAgent
+from app.agent.agent import (
+    AgentAnswer,
+    AgentError,
+    AgentStepLimitError,
+    AgentTurn,
+    ResponseAgent,
+)
 from app.agent.deletion_requests import PendingDeletion
 from app.agent.replies.answers import AnswerMessages, AnswerSender
+from app.agent.replies.deletion import confirms_deletion
 from app.agent.replies.messenger import MessengerError
 from app.agent.replies.templates import (
     ReplyWording,
     ReplyWordingUnavailableError,
     collection_confirmation,
-    confirms_deletion,
     reply_wording,
 )
 from app.agent.send import deletion_request
@@ -110,7 +120,11 @@ from app.memory.session import (
     WorkingSet,
 )
 from app.models.base import Message
-from app.models.errors import ModelError, ModelRateLimitError, ModelUnavailableError
+from app.models.errors import (
+    ModelError,
+    ModelRateLimitError,
+    ModelUnavailableError,
+)
 from app.pipeline.steps.confirm import FALLBACK_LANGUAGE
 
 logger = logging.getLogger(__name__)
@@ -128,6 +142,11 @@ RETRYABLE_ERRORS: Final = (
 FINAL_ERRORS: Final = (AgentError, ModelError)
 # Failures of the stores after sending: storing the exchange is tried again.
 STORE_ERRORS: Final = (RedisError, SQLAlchemyError)
+# Sent when no answer could be made. The model may be what failed, so it can't
+# write this line: it is fixed, and in English for every user (record 0020).
+EMERGENCY_ERROR_TEXT: Final = (
+    "Sorry, something went wrong on my side. Please try again in a few minutes."
+)
 
 
 class ChatOutcome(StrEnum):
@@ -399,7 +418,9 @@ class ChatResponder:
         if not labelled.receipt.confirm_collection:
             return ChatOutcome.COLLECTION_HINT
         message = labelled.received.message
-        confirmation = collection_confirmation(message.text, _wording_in(labelled.profile.language))
+        confirmation = collection_confirmation(
+            message.text, _save_wording_in(labelled.profile.language)
+        )
         try:
             async with (
                 self._conversations.one_answer_at_a_time(labelled.user_id) as conversations,
@@ -424,7 +445,6 @@ class ChatResponder:
                         AnswerMessages(
                             intro=confirmation.text,
                             results=(),
-                            wording=None,
                             intro_reply_to_message_id=share_message_id,
                         ),
                         message.received_at,
@@ -443,7 +463,7 @@ class ChatResponder:
         self, prepared: _Prepared | None, error: Exception, *, last_try: bool
     ) -> ChatOutcome:
         if not last_try:
-            logger.warning("chat_answer_retry", extra={"error": type(error).__name__})
+            logger.warning("chat_answer_retry", extra=failure_details(error))
             raise RetryLaterError(type(error).__name__) from error
         return await self._fail(prepared, error)
 
@@ -601,7 +621,7 @@ class ChatResponder:
 
     async def _fail(self, prepared: _Prepared | None, error: Exception) -> ChatOutcome:
         """Send the bot's error message, if the message and its sender are known."""
-        logger.error("chat_answer_failed", extra={"error": type(error).__name__})
+        logger.error("chat_answer_failed", extra=failure_details(error))
         if prepared is None:
             return ChatOutcome.FAILED
         async with (
@@ -612,11 +632,10 @@ class ChatResponder:
                 return ChatOutcome.NO_USER
             if await self._memory.start_reply(prepared.user_id, prepared.receipt_id, None) is None:
                 return ChatOutcome.ALREADY_SENT
-            wording = _wording_in(prepared.profile.language)
             try:
                 await self._sender.send(
                     prepared.profile.recipient_id,
-                    AnswerMessages(intro=wording.error, results=(), wording=None),
+                    AnswerMessages(intro=EMERGENCY_ERROR_TEXT, results=()),
                     prepared.received.message.received_at,
                 )
             except MessengerError as send_error:
@@ -652,8 +671,41 @@ def _turn(prepared: _Prepared) -> AgentTurn:
     )
 
 
-def _wording_in(language: str | None) -> ReplyWording:
-    """Return the bot's fixed wording in the user's language, or the fallback language."""
+def failure_details(error: Exception) -> dict[str, object]:
+    """Describe why an answer failed, for the log, without any user or model text.
+
+    Only fixed reasons and counts: the error's class, a model error's
+    operation, status and provider label, and its message, which model errors
+    keep free of request and response content (`app.models.errors`); the step
+    limit's counts and the reason codes of the answers it refused. Cut-offs are
+    asked again inside the agent, which logs each with its token counts.
+
+    Args:
+        error: What made the answer fail.
+
+    Returns:
+        The log line's fields.
+    """
+    details: dict[str, object] = {"error": type(error).__name__}
+    if isinstance(error, ModelError):
+        details.update(
+            reason=str(error),
+            operation=error.operation,
+            status=error.status,
+            error_type=error.error_type,
+        )
+    if isinstance(error, AgentStepLimitError):
+        details.update(
+            reason=str(error),
+            steps=error.steps,
+            cut_offs=error.cut_offs,
+            rejections=list(error.rejections),
+        )
+    return details
+
+
+def _save_wording_in(language: str | None) -> ReplyWording:
+    """Return the save flow's fixed wording in the user's language, or the fallback language."""
     if language is not None:
         try:
             return reply_wording(language)
