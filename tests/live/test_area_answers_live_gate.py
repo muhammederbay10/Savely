@@ -121,7 +121,7 @@ def test_a_passing_case_shows_its_intro_grouping_and_rejections_with_the_documen
     pytester: pytest.Pytester,
 ) -> None:
     """What a person reads must be in the emitted line, not only in logging `extra` fields."""
-    pytester.makepyfile(
+    emitting_test = pytester.makepyfile(
         test_emitted_area_case="""
         from tests.live.test_area_answers_live import AreaCaseResult, logger
 
@@ -140,7 +140,16 @@ def test_a_passing_case_shows_its_intro_grouping_and_rejections_with_the_documen
         """
     )
 
-    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "--log-cli-level=INFO")
+    result = pytester.runpytest_inprocess(
+        str(emitting_test),
+        "-c",
+        str(REPO_ROOT / "pyproject.toml"),
+        "--rootdir",
+        str(REPO_ROOT),
+        "-p",
+        "no:cacheprovider",
+        "--log-cli-level=INFO",
+    )
 
     result.assert_outcomes(passed=1)
     output = result.stdout.str()
