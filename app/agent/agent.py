@@ -16,12 +16,14 @@ of an answer that was cut off:
    calls forbidden. The last step is always an answer step, so the loop ends
    with an answer or an explicit error.
 4. The final answer is a JSON object: the user's language, a short reply in
-   it, a notice when search fell back, the ids of the items to show, and
-   `outcome`, which says whether the reply shows results. It is checked
-   before it is accepted: it may list only items the tools returned (or the
-   user's last results), it must carry a notice when a search fell back, an
-   answer that says it shows results must list them (and one that found
-   nothing lists none), and it must fit in one DM. A wrong answer is sent back
+   it, a notice when search fell back, the ids of the items to show, the ids
+   of any other saves shown as extras, and `outcome`, which says whether the
+   reply shows results. It is checked before it is accepted: it may list only
+   items the tools returned (or the user's last results), it must carry a
+   notice when a search fell back, an answer that says it shows results must
+   list them (and one that found nothing lists none), when the turn searched
+   an area its results are only items in that area, and it must fit in one
+   DM. A wrong answer is sent back
    to the model with what was wrong, within the same step limit; a malformed
    one is asked for again in the answer step, any other goes back to a tool
    step, so the model can search before it answers again.
@@ -38,6 +40,14 @@ message in the same language (`AgentAnswer.deletion_confirmation`); the caller
 makes it confirmable only after delivering it (`app.agent.send.send_answer`).
 A successful `confirm_data_deletion` ends the turn at once with that "done"
 message: no model call, translation or other tool runs after the erasure.
+
+**Area answers (SAV-42).** When a turn searched an area, `item_ids` may
+only hold items a search found in that area (`ToolOutcome.area_matches`).
+Other saves the model wants to offer, such as those of a wider search, go in
+`extra_item_ids`, and the reply says they are not in the area. Extras are
+shown after the matches, within the cap, and never kept for "show more".
+Each result's quoted reel shows where its save is, so the grouping is visible
+in every language without words of the bot's own.
 
 **The cap.** An answer lists at most `AGENT_MAX_RESULTS_PER_ANSWER` items: the
 answer format says so (`maxItems`), and so does the prompt, so the answer stays
@@ -224,6 +234,7 @@ class _FinalAnswer(BaseModel):
     reply: str = Field(min_length=1)
     notice: str | None
     item_ids: tuple[uuid.UUID, ...]
+    extra_item_ids: tuple[uuid.UUID, ...] = ()
     outcome: AnswerOutcome
 
     def outcome_matches_items(self) -> bool:
@@ -263,6 +274,15 @@ def _answer_schema(max_results: int) -> OutputSchema:
                         "results are kept for 'show more'."
                     ),
                 },
+                "extra_item_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": max_results,
+                    "description": (
+                        "Other saves shown after item_ids that do not match what the user "
+                        "asked, e.g. outside the area they asked about. Usually empty."
+                    ),
+                },
                 "outcome": {
                     "type": "string",
                     "enum": [outcome.value for outcome in AnswerOutcome],
@@ -273,7 +293,7 @@ def _answer_schema(max_results: int) -> OutputSchema:
                     ),
                 },
             },
-            "required": ["language", "reply", "notice", "item_ids", "outcome"],
+            "required": ["language", "reply", "notice", "item_ids", "extra_item_ids", "outcome"],
             "additionalProperties": False,
         },
     )
@@ -302,6 +322,8 @@ class _Turn:
     searches: list[SearchUsed] = field(default_factory=list)
     # Each of this turn's searches' results, in call order, each in its own order.
     search_results: list[tuple[uuid.UUID, ...]] = field(default_factory=list)
+    # The same for this turn's searches with an area filter, their results in the area only.
+    area_search_results: list[tuple[uuid.UUID, ...]] = field(default_factory=list)
     notices: set[Notice] = field(default_factory=set)
     availability_gaps: dict[tuple[uuid.UUID, str], AvailabilityGap] = field(default_factory=dict)
     asks_deletion_confirmation: bool = False
@@ -510,6 +532,8 @@ class ResponseAgent:
             if outcome.search is not None:
                 state.searches.append(outcome.search)
                 state.search_results.append(outcome.offered_item_ids)
+            if outcome.area_matches is not None:
+                state.area_search_results.append(outcome.area_matches)
             messages.append(
                 Message(role="tool", content=outcome.as_json(), tool_call_id=tool_call.id)
             )
@@ -517,8 +541,13 @@ class ResponseAgent:
 
     def _check_answer(self, final: _FinalAnswer, state: _Turn) -> str | None:
         """Check a well-formed final answer; return what to tell the model, or `None` if valid."""
-        if not set(final.item_ids) <= state.allowed_item_ids:
+        if not set(final.item_ids) | set(final.extra_item_ids) <= state.allowed_item_ids:
             return self._prompts.unknown_items
+        outside_area = _outside_area(final.item_ids, state)
+        if outside_area:
+            return self._prompts.outside_area.format(
+                item_ids=", ".join(str(item_id) for item_id in outside_area)
+            )
         if state.notices and not (final.notice or "").strip():
             return self._prompts.missing_notice
         # The deletion question replaces the reply, so what it claims is never sent.
@@ -531,16 +560,19 @@ class ResponseAgent:
     async def _finish(self, final: _FinalAnswer, state: _Turn) -> AgentAnswer:
         if state.asks_deletion_confirmation:
             return await self._deletion_question(final.language)
-        cards = await state.tools.result_cards(final.item_ids)
+        cards = await state.tools.result_cards((*final.item_ids, *final.extra_item_ids))
+        listed = set(final.item_ids)
+        matches = [card for card in cards if card.item_id in listed]
+        extras = [card for card in cards if card.item_id not in listed]
         cap = self._settings.agent_max_results_per_answer
-        shown: tuple[ResultCard, ...] = cards[:cap]
+        shown = (*matches[:cap], *extras[: max(cap - len(matches), 0)])
         wording = await self._wording(final.language) if shown else None
         searches = (tuple(state.searches) or state.previous_searches) if cards else ()
         return AgentAnswer(
             language=final.language,
             messages=AnswerMessages(intro=final.intro(), results=shown, wording=wording),
             notices=frozenset(state.notices),
-            more_item_ids=_more_item_ids(shown, cards[cap:], state),
+            more_item_ids=_more_item_ids(shown, matches, state),
             availability_gaps=tuple(state.availability_gaps.values()),
             searches=searches,
         )
@@ -617,22 +649,33 @@ def _unshown(turn: AgentTurn) -> tuple[uuid.UUID, ...]:
     return tuple(turn.working_set[shown:])
 
 
+def _outside_area(item_ids: Sequence[uuid.UUID], state: _Turn) -> list[uuid.UUID]:
+    """Return the listed items no search found in the area, when the turn searched one."""
+    if not state.area_search_results:
+        return []
+    in_area = {item_id for results in state.area_search_results for item_id in results}
+    return [item_id for item_id in item_ids if item_id not in in_area]
+
+
 def _more_item_ids(
-    shown: Sequence[ResultCard], listed_beyond_cap: Sequence[ResultCard], state: _Turn
+    shown: Sequence[ResultCard], matches: Sequence[ResultCard], state: _Turn
 ) -> tuple[uuid.UUID, ...]:
     """Return the results kept for "show more", in order; none when nothing is shown.
 
-    First the items the answer listed beyond the cap, then the results it did
-    not show: those of the searches the answer presents, judged by every item
+    First the matches the answer listed beyond the cap, then the results it did
+    not show: those of the searches the answer presents, judged by every match
     it listed, beyond the cap too (`_presented_results`); or, when the answer
     continues the last results without a new search, the last results not
-    shown yet.
+    shown yet. After an area search, only results in the area count, so
+    extras and wider searches never come back as more matches.
     """
     if not shown:
         return ()
     shown_ids = [card.item_id for card in shown]
-    beyond_cap_ids = [card.item_id for card in listed_beyond_cap]
-    pool: Sequence[uuid.UUID] = _presented_results(shown_ids + beyond_cap_ids, state.search_results)
+    match_ids = [card.item_id for card in matches]
+    beyond_cap_ids = [item_id for item_id in match_ids if item_id not in shown_ids]
+    searched = state.area_search_results or state.search_results
+    pool: Sequence[uuid.UUID] = _presented_results(match_ids, searched)
     if not pool and set(shown_ids) <= set(state.previous_unshown):
         pool = state.previous_unshown
     candidates = beyond_cap_ids + list(pool)

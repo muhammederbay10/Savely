@@ -10,6 +10,10 @@
    combined with full-text search, ranked by keyword.
 5. **L2:** if fewer than `SEARCH_MIN_RESULTS` items were found, the filters are
    relaxed and items that are not fully indexed yet are searched by keyword.
+6. **In the area:** when the query has an area filter, the result names the
+   items that are in that area: every item that met all filters, and the L2
+   items whose own place or hint still has the area (one more query). The
+   answer may only present those as being there (SAV-42).
 
 Everything runs inside `SEARCH_TIME_BUDGET_SECONDS`. When the budget runs
 out, search answers with what it found and marks the answer incomplete.
@@ -138,6 +142,9 @@ class SearchResult:
         normalized: How each wording of the query was normalized.
         availability_gaps: Streaming availability to fetch or refresh for the
             asking user's country.
+        in_area: The hits in the area the query asked for; `None` when it
+            asked for no area. An L2 hit is in it only when its own place or
+            hint has the area, not when L2 widened it to the city.
     """
 
     hits: tuple[SearchHit, ...]
@@ -147,6 +154,7 @@ class SearchResult:
     incomplete: bool
     normalized: tuple[NormalizedWording, ...]
     availability_gaps: tuple[AvailabilityGap, ...]
+    in_area: frozenset[uuid.UUID] | None = None
 
 
 def _utc_now() -> datetime:
@@ -165,6 +173,7 @@ class _Run:
     incomplete: bool = False
     normalized: dict[str, NormalizedWording] = field(default_factory=dict)
     availability_gaps: tuple[AvailabilityGap, ...] = ()
+    in_area: frozenset[uuid.UUID] | None = None
 
     def fall_back(self, level: FallbackLevel, reason: FallbackReason, **details: object) -> None:
         step = FallbackStep(level=level, reason=reason)
@@ -181,6 +190,7 @@ class _Run:
             incomplete=self.incomplete,
             normalized=tuple(self.normalized.values()),
             availability_gaps=self.availability_gaps,
+            in_area=self.in_area,
         )
 
 
@@ -210,12 +220,14 @@ class _Conditions:
         filters: Where each type filter holds, by slot. They must all hold on
             the same linked entity.
         availability_slots: The slots of filters on streaming availability.
+        area_slots: The slots of area filters.
     """
 
     scope: tuple[ColumnElement[bool], ...]
     tags: dict[str, ColumnElement[bool]]
     filters: dict[str, FilterPredicates]
     availability_slots: frozenset[str]
+    area_slots: frozenset[str]
 
     def strict(self) -> list[ColumnElement[bool]]:
         return [*self.scope, *self.tags.values(), all_filters_hold(list(self.filters.values()))]
@@ -227,6 +239,12 @@ class _Conditions:
             if slot not in self.availability_slots
         ]
         return [*self.scope, *self.tags.values(), all_filters_hold(kept)]
+
+    def in_area(self) -> ColumnElement[bool] | None:
+        """Return where every area filter holds, on one mention; `None` without one."""
+        if not self.area_slots:
+            return None
+        return all_filters_hold([self.filters[slot] for slot in self.area_slots])
 
 
 class HybridRetriever:
@@ -308,9 +326,14 @@ class HybridRetriever:
             ranking = _ranking(plan, None)
             found = await self._find(session, conditions.strict(), ranking, limit)
         run.hits = [_hit(row, run.level) for row in found or []]
+        in_area = conditions.in_area()
+        if in_area is not None:
+            run.in_area = frozenset(hit.item_id for hit in run.hits)
         if len(run.hits) < self._settings.search_min_results:
             run.fall_back(FallbackLevel.RELAXED, FallbackReason.FEW_RESULTS, found=len(run.hits))
             await self._relax(session, plan, normalized, ranking, limit, run)
+            if in_area is not None:
+                await self._add_relaxed_in_area(session, plan.query.user_id, in_area, run)
         run.availability_gaps = await self._availability_gaps(
             session, plan, conditions, country, run
         )
@@ -393,6 +416,22 @@ class HybridRetriever:
             conditions, catch_up = _catch_up(plan, normalized)
             rows = await self._find(session, conditions, catch_up, room, found)
             run.hits.extend(_hit(row, FallbackLevel.RELAXED) for row in rows)
+
+    async def _add_relaxed_in_area(
+        self,
+        session: AsyncSession,
+        user_id: uuid.UUID,
+        in_area: ColumnElement[bool],
+        run: _Run,
+    ) -> None:
+        """Add the L2 hits whose own place or hint has the asked area to `run.in_area`."""
+        relaxed = [hit.item_id for hit in run.hits if hit.level is FallbackLevel.RELAXED]
+        if not relaxed:
+            return
+        rows = await session.scalars(
+            select(SavedItem.id).where(owned_by(user_id), SavedItem.id.in_(relaxed), in_area)
+        )
+        run.in_area = (run.in_area or frozenset()) | frozenset(rows)
 
     async def _availability_gaps(
         self,
@@ -518,6 +557,7 @@ def _conditions(
     }
     filters: dict[str, FilterPredicates] = {}
     availability: set[str] = set()
+    areas: set[str] = set()
     for typed in plan.filters:
         slot = f"{FILTER_SLOT_PREFIX}{typed.search_filter.name}"
         value = _normalized_filter(typed, normalized).value
@@ -530,11 +570,14 @@ def _conditions(
         )
         if typed.search_filter.source is FilterSource.COUNTRY_AVAILABILITY:
             availability.add(slot)
+        if typed.search_filter.kind is FilterKind.AREA:
+            areas.add(slot)
     return _Conditions(
         scope=tuple(_scope_conditions(plan, normalized, indexed=True)),
         tags=tags,
         filters=filters,
         availability_slots=frozenset(availability),
+        area_slots=frozenset(areas),
     )
 
 

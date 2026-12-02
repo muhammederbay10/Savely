@@ -46,6 +46,12 @@ no model or tool runs after the user is gone.
 short-term memory (SAV-18) can keep the filters behind the last results and a
 follow-up such as "only the cheap ones" can repeat them with one more.
 
+**Each result says where it is**: its linked place's narrowest address level,
+or, with no linked place, the area hints of what the post said. A search with
+an area filter also says which results are `in_area`, and reports them
+(`ToolOutcome.area_matches`), so the answer can present only those as being
+in the area the user asked about (SAV-42).
+
 **Arguments are checked** against each tool's schema, and search filters
 against the content type's declared filters (`plan_search`). A wrong argument
 comes back to the model as an error it can correct, never as a crash. The
@@ -75,7 +81,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.deletion_requests import DeletionRequests, PendingDeletion
-from app.agent.replies.answers import ResultCard
+from app.agent.replies.answers import NAME_SEPARATOR, ResultCard
 from app.agent.search.fallback import FallbackLevel
 from app.agent.search.normalization import NormalizationMethod
 from app.agent.search.query import (
@@ -107,7 +113,7 @@ from app.models.base import ToolCall, ToolDefinition
 from app.pipeline.vocabulary.corrections import CorrectionError, ItemCorrection
 from app.pipeline.vocabulary.normalize import NormalizeOutcome
 from app.pipeline.vocabulary.open_values import document_of_item, find_open_values
-from app.types.base import ContentType, FilterKind, FilterSource
+from app.types.base import MENTIONS_FIELD, ContentType, FilterKind, FilterSource
 from app.types.registry import ContentTypeRegistry
 
 logger = logging.getLogger(__name__)
@@ -253,6 +259,8 @@ class ToolOutcome:
             question instead of the model's reply.
         completion: Set when the user's data was deleted; the turn ends with it.
         search: The search this call ran, when it was one and it ran.
+        area_matches: The offered items in the area the search asked for,
+            best first; `None` when the call was no search with an area filter.
     """
 
     content: Mapping[str, object] = field(repr=False)
@@ -262,6 +270,7 @@ class ToolOutcome:
     asks_deletion_confirmation: bool = False
     completion: DeletionCompletion | None = None
     search: SearchUsed | None = None
+    area_matches: tuple[uuid.UUID, ...] | None = None
 
     def as_json(self) -> str:
         """Return the content as the JSON text the model reads."""
@@ -664,7 +673,7 @@ class UserTools:
             users' items, or of deleted ones, are left out.
         """
         async with self._sessions() as session:
-            return tuple(await _cards(session, self._context.user_id, item_ids))
+            return tuple(await _cards(session, self._context.user_id, item_ids, self._registry))
 
     async def _search_items(self, arguments: SearchItemsArguments) -> ToolOutcome:
         filters: dict[str, FilterValue] = {
@@ -723,7 +732,7 @@ class UserTools:
             return _error(str(error))
         item_ids = tuple(hit.item_id for hit in result.hits)
         async with self._sessions() as session:
-            cards = await _cards(session, self._context.user_id, item_ids)
+            cards = await _cards(session, self._context.user_id, item_ids, self._registry)
         fully_indexed = {hit.item_id: hit.fully_indexed for hit in result.hits}
         notices = _notices(result)
         content: dict[str, object] = {
@@ -736,6 +745,7 @@ class UserTools:
                     "label": card.label,
                     "area": card.area,
                     "still_indexing": not fully_indexed[card.item_id],
+                    **_in_area(card.item_id, result.in_area),
                 }
                 for number, card in enumerate(cards, start=1)
             ],
@@ -748,12 +758,18 @@ class UserTools:
                 and wording.wording != wording.value
             ],
         }
+        area_matches = (
+            None
+            if result.in_area is None
+            else tuple(card.item_id for card in cards if card.item_id in result.in_area)
+        )
         return ToolOutcome(
             content=content,
             offered_item_ids=tuple(card.item_id for card in cards),
             notices=notices,
             availability_gaps=result.availability_gaps,
             search=used,
+            area_matches=area_matches,
         )
 
     async def _get_item(self, arguments: GetItemArguments) -> ToolOutcome:
@@ -956,6 +972,11 @@ def _notices(result: SearchResult) -> frozenset[Notice]:
     return frozenset(notices)
 
 
+def _in_area(item_id: uuid.UUID, in_area: frozenset[uuid.UUID] | None) -> dict[str, bool]:
+    """Say whether a result is in the area its search asked for; nothing when it asked none."""
+    return {} if in_area is None else {"in_area": item_id in in_area}
+
+
 def _type_filters_description(registry: ContentTypeRegistry) -> str:
     described = [
         f"Type '{content_type.name}' ({content_type.description}) filters: "
@@ -1017,10 +1038,14 @@ async def _streaming(
 
 
 async def _cards(
-    session: AsyncSession, user_id: uuid.UUID, item_ids: Sequence[uuid.UUID]
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    item_ids: Sequence[uuid.UUID],
+    registry: ContentTypeRegistry,
 ) -> list[ResultCard]:
     if not item_ids:
         return []
+    hint_fields = _area_hint_fields(registry)
     rows = await session.execute(
         select(SavedItem).where(SavedItem.id.in_(list(item_ids)), SavedItem.user_id == user_id)
     )
@@ -1038,7 +1063,7 @@ async def _cards(
                 item_id=item.id,
                 names=tuple(entity.name for entity in linked),
                 label=item.category,
-                area=_area(first) if first is not None else None,
+                area=_area(first) if first is not None else _hinted_area(item, hint_fields),
                 link=_link(first) if first is not None else None,
                 post_url=item.post_url,
                 source_message_id=item.source_message_id,
@@ -1050,6 +1075,31 @@ async def _cards(
 def _area(entity: Entity) -> str | None:
     """Return the narrowest address level a place has, e.g. its neighbourhood or district."""
     return entity.neighbourhood or entity.district or entity.city
+
+
+def _area_hint_fields(registry: ContentTypeRegistry) -> dict[str, str]:
+    """Map each type with an area filter to the key of its mentions' area hint."""
+    return {
+        content_type.name: search_filter.mention_field
+        for content_type in registry.all()
+        for search_filter in content_type.search_filters
+        if search_filter.kind is FilterKind.AREA and search_filter.mention_field is not None
+    }
+
+
+def _hinted_area(item: SavedItem, hint_fields: Mapping[str, str]) -> str | None:
+    """Return where the post said its places are, for an item no resolver linked.
+
+    Its mentions' area hints, as written, each once and in order, e.g.
+    "Kadıköy" or "Kadıköy / Moda" for a list post; `None` when it gave none.
+    """
+    hint_field = hint_fields.get(item.type or "")
+    mentions = item.fields.get(MENTIONS_FIELD) if hint_field is not None else None
+    if not isinstance(mentions, list):
+        return None
+    hints = (mention.get(hint_field) for mention in mentions if isinstance(mention, dict))
+    unique = dict.fromkeys(hint.strip() for hint in hints if isinstance(hint, str) and hint.strip())
+    return NAME_SEPARATOR.join(unique) or None
 
 
 def _link(entity: Entity) -> str | None:

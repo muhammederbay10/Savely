@@ -288,8 +288,17 @@ async def test_relaxed_filters_are_reported_as_broader_results(
                     {"type": "place", "category": "restaurant", "filters": {"area": "Bebek"}},
                 )
             ),
-            final_answer(
-                "en", "Nothing in Bebek itself; nearby:", [meze, kimchi], notice="Broader matches."
+            # L2 widened Bebek to its city, so neither result is in Bebek (SAV-42):
+            # they are shown only as extras.
+            structured_reply(
+                {
+                    "language": "en",
+                    "reply": "Nothing in Bebek itself; these two are elsewhere in İstanbul:",
+                    "notice": "Broader matches.",
+                    "item_ids": [],
+                    "extra_item_ids": [str(meze), str(kimchi)],
+                    "outcome": "no_results",
+                }
             ),
         ],
     )
@@ -298,9 +307,13 @@ async def test_relaxed_filters_are_reported_as_broader_results(
 
     (search,) = tool_results(under_test.generator.requests[1])
     assert search["relaxed"] == ["filters.area"]
-    assert {result["item_id"] for result in search["results"]} == {str(kimchi), str(meze)}  # type: ignore[union-attr]
+    assert {(result["item_id"], result["in_area"]) for result in search["results"]} == {  # type: ignore[union-attr]
+        (str(kimchi), False),
+        (str(meze), False),
+    }
     assert search["notices"] == [Notice.BROADER_RESULTS]
     assert answer.notices == frozenset({Notice.BROADER_RESULTS})
+    assert [card.item_id for card in answer.messages.results] == [meze, kimchi]
 
 
 async def test_an_answer_may_only_list_items_the_tools_returned(
