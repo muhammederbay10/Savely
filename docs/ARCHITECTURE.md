@@ -42,7 +42,7 @@ flowchart LR
     DEC["Gemini Decision 1<br/>(typed decisions, multimodal)"]
     STT["Speech-to-text"]
     TXT["Text model<br/>(DeepSeek V4.1 Flash)"]
-    MM["Multimodal model<br/>(rare escalation)"]
+    MM["Multimodal model<br/>(when the text isn't enough)"]
     EMB["Embedding model"]
     RES["Resolvers<br/>Google Places · TMDB · Open Library"]
   end
@@ -114,15 +114,19 @@ flowchart TD
   A[CaptureEvent] --> B[1. Fetch<br/>caption, location tag, media URL<br/>→ download thumbnail + video now, links expire]
   B --> C[2. Classify + route — Gemini Decision 1 on the video, one pass<br/>choice: built-in type — place · movie/series · book · … · none of these<br/>yes/no: is it a list of several things?]
   C --> AT{Does the file have<br/>an audio track?}
-  AT -- "no: no speech" --> X
+  AT -- "no: no speech" --> X0
   AT -- yes --> T[3. Speech-to-text, always<br/>empty or nearly empty transcript = no speech]
-  T --> X[4. Extract — text model<br/>caption + location tag + transcript<br/>→ category + tags in open words · entity candidates<br/>· the type's fields · summary]
-  X --> NV[Normalize open values against the vocabulary<br/>exact hit → reuse · otherwise privacy gate,<br/>then decision model: an existing value or 'new']
-  NV --> X2
-  X2{Type needs an entity<br/>and none was found?}
-  X2 -- "yes (e.g. silent reel)" --> V[Escalate: multimodal generative model<br/>watches the video itself]
-  V --> F
-  X2 -- no --> F[5. Resolve — the type's resolver<br/>place → Google Places · movie → TMDB · book → Open Library<br/>types without a resolver and open categories → none]
+  T --> X0{Caption or transcript?}
+  X0 -- "neither, media stored" --> V
+  X0 -- yes --> X[4. Extract — text model<br/>caption + location tag + transcript<br/>→ category + tags in open words · entity candidates<br/>· the type's fields · summary · describes the post?]
+  X --> X2{Text describes the post, and names<br/>an entity if the type needs one?}
+  X2 -- "no (e.g. only hashtags, no venue named)" --> V[Video model watches the media itself<br/>same schema: an entity, or a description<br/>such as 'nature video' · at most once]
+  X2 -- yes --> NV
+  V --> TC{Built-in type, described<br/>without an entity?}
+  TC -- "yes" --> TC2[Decision model checks the type again, text only<br/>same type → keep · any other answer → none]
+  TC2 --> NV
+  TC -- no --> NV
+  NV[Normalize open values against the vocabulary<br/>exact hit → reuse · otherwise privacy gate,<br/>then decision model: an existing value or 'new'] --> F[5. Resolve — the type's resolver<br/>place → Google Places · movie → TMDB · book → Open Library<br/>types without a resolver and open categories → none]
   F --> G[Gemini Decision 1 choice:<br/>video + resolver candidates → which one? + confidence]
   G --> G2{Confident?}
   G2 -- yes --> I[6. Store entity/entities + link to saved item]
@@ -133,8 +137,9 @@ flowchart TD
 
 Notes:
 - **Why two model types.** Gemini Decision 1 only gives typed answers (yes/no, choice, score, with calibrated probabilities). It can't write text or pull an open-ended name like "Kronotrop" or "Inception" out of a video. Because it **takes video directly**, though, it makes the fixed decisions while looking at the video (steps 2 and 5).
-- **Video → text first, then a cheap text model.** We turn speech into text and let a cheap text model (DeepSeek V4.1 Flash) do the extraction. The video model is only an escalation, for posts where the caption and speech weren't enough. When it runs, it reads the caption and transcript as well as the media, so its answer replaces the text model's whenever it is usable: when it names an entity, and also when it names none but lists a mention that says something, such as an unnamed venue with its area or cuisine. Only an empty answer keeps the text model's, and a reply that breaks the schema still fails the step; without a name the item records `escalation: not_found` either way ([decision record 0017](decisions/0017-filters-from-extracted-values.md#update-the-video-models-unnamed-answer-is-kept-sav-49-1-dec-2026)).
-- **No OCR.** Silent reels whose only information is a text overlay go to the video-model escalation. We track the escalation rate. If it's high for some types (common for food reels), revisit this.
+- **Video → text first, then a cheap text model.** We turn speech into text and let a cheap text model (DeepSeek V4.1 Flash) do the extraction. The video model is a pipeline tool for **whenever the text isn't enough**, for any kind of post, with or without a built-in type ([decision record 0023](decisions/0023-video-model-when-text-is-not-enough.md)). It is asked at most once per item, only when there is stored media, and only for one of three reasons, which the extract step records and logs: `no_text` (no caption and no transcript: the text model is skipped, because it would only read the collection hint the video model reads too), `text_not_descriptive` (the text model answered `describes_post=false`, e.g. a caption of only emojis or hashtags) and `no_named_entity` (a type with a resolver whose text named no entity). Text that describes the post, and names an entity when the type needs one, never reaches the video model. `describes_post` is a yes/no answer both models give next to the type's schema; it is never stored. The video model reads the caption and transcript as well as the media, and its answer replaces the text model's whenever it is usable: when it names an entity, when it lists a mention that says something (an unnamed venue with its area, [record 0017](decisions/0017-filters-from-extracted-values.md#update-the-video-models-unnamed-answer-is-kept-sav-49-1-dec-2026)), or when it describes the post without naming anything, such as a "nature video" or a "football match". It never guesses a name, venue, team, player or title. An answer that is none of these keeps the text model's; with no text answer (`no_text`) it is the only answer and is stored. A reply that breaks the schema fails the step. Categories stay open words (record 0005) and go through the normal vocabulary normalization, so the user finds the item by them.
+- **The type check after the video model.** When the kept answer is the video model's description of a post with a built-in type and names no entity (e.g. a landscape reel the decision model took for a place), the normalize step first asks the decision model the type question once more, text only, with the caption, the collection and what the video model saw. The type stays only if it picks the same type again; any other answer drops it to none, and the item keeps only the shared fields (summary, category, tags). It never moves an item to another built-in type, and an item without one is never checked. The check runs after the extraction was recorded, so a failed check is tried again without another video call. Per item that is at most two extraction calls (text and video, or video alone) and one type decision, besides transport retries and the other steps' calls.
+- **No OCR.** Silent reels whose only information is a text overlay go to the video model. We track the escalation rate and its reasons. If it's high for some types (common for food reels), revisit this.
 - **One pass, many questions.** Each decision call sends the video once with all its questions. Google says it handles up to 1,000 questions per pass.
 - **List posts.** "5 movies to watch this weekend" or "3 cafés in Kadıköy" is one post with **several entities**. The extractor returns a list, and each entity is resolved and linked to the same saved item.
 - **The user's collection is a hint, not the type.** A "Food" collection can hold a restaurant and a recipe. The collection name is stored and used as a search filter and as a hint during classification, but the type is decided per post.
@@ -146,7 +151,7 @@ Notes:
 - **Prompts** live in `app/pipeline/prompts.py`, in one `PipelinePrompts` object with a version. The version is stored with each step's result, so an evaluation names the wording it scored. A wording change gets a new version and is scored on the eval set.
 - **The confirmation** is written in the user's language. Until it is known (or while that language has no wording), it is written in English. It names the collection the user gave the post, when they did before it was sent (§3.1, record 0018).
 - **The confirmation quotes its reel** (SAV-41, decision record 0004). Saving takes long enough that a user who shares several reels in a row gets the notes later, one after another, so each note replies to the message its item was saved with (`reply_to.mid` = `source_message_id`), and Instagram shows that reel above it. This holds for DM shares and saves into the collaborative collection alike, and for the collection confirmations ("Saved to Food"). If Meta refuses the reply (`MessengerRequestError`, e.g. the message was deleted), nothing was sent, so the same text goes out once without the quote, never a third time. A reply that may have arrived (a timeout or a 5xx), is still throttled after the messenger's retries, or falls outside the reply window gets no plain copy. An item without a message id gets a plain message. The `confirm` step's output records which happened in `quote`: `quoted`, `refused_sent_plain` or `no_source_message` (`app/agent/replies/quoting.py`).
-- **Cost and escalation** are logged per item: its type, whether it was escalated, and the charges of its model calls.
+- **Cost and escalation** are logged per item: its type, whether it was escalated and why, and the charges of its model calls.
 - **Any language, anywhere.** Captions, speech and replies can be in any language, and places can be in any country. Nothing in the pipeline assumes a language, a city or a country (decision record 0005).
 
 ### 3.4 Content types, open categories and the vocabulary
@@ -318,7 +323,7 @@ Every model sits behind a small provider interface (`generator.generate`, `class
 | **Fixed decisions:** content type, subtype/tags, is-list, which resolver candidate, vocabulary privacy gate + match-or-new, filter normalization, deep-look yes/no, memory gate + consolidation, whether a text right after a share names its collection (record 0018), whether the model's deletion question says it can't be undone and gives the time limit (record 0020) | **Gemini Decision 1** (`google/gemini-decision-1`, launched 11 Nov 2026), through its own endpoint `POST /api/alpha/decisions`, not chat completions | Takes **text, images, audio, video and PDFs directly**. Typed outputs with calibrated probabilities, up to 1,000 questions per pass, ~50–100 ms model time (Google's figures), $0.10/M input tokens, output free | Brand new, and all benchmarks are Google's own. It does not decide whether a video has speech: it gave high speech probabilities for videos with no audio track (§3.3). Video is still token-heavy, so cost scales with video length. Do counting, maths and dates in code |
 | **Speech-to-text** (every item with an audio track) | `microsoft/mai-transcribe-2`; fallback `openai/gpt-transcribe` when MAI returns an error or an empty transcript. No routing by language | Many reels say the name out loud, in any language. In our test MAI had the lowest error rate in four of six languages, and it returns the detected language with word and segment timestamps | Background music lowers accuracy. Keep MAI's language and timestamps. The GPT fallback returns none, so they are stored as unavailable, not left out. An empty or nearly empty final transcript means no speech |
 | **Open-ended extraction** (entity names, type fields, summary) and **memory extraction** | `deepseek/deepseek-v4.1-flash` (the same model as the response agent), pinned to a provider hosted outside China | Names and summaries aren't fixed choices, so a decision model can't produce them. Text in, so it's cheap | Only as good as the caption + transcript it receives. The provider is a setting; which one, and where it is hosted, is verified with the model clients (SAV-10) |
-| **Escalation:** watch the video when the text gave no entity | `google/gemini-2.5-flash`, with the video file as input | Catches what the caption and speech missed (silent reels with text overlays, recognisable storefronts or movie scenes) | Most expensive per call. Track the escalation rate per type. It also reported speech in videos with no audio track, so its speech answer is not used |
+| **Escalation:** watch the video when the text isn't enough (no text, text that doesn't describe the post, or no entity for a type that needs one) | `google/gemini-2.5-flash`, with the video file as input | Catches what the caption and speech missed (silent reels with text overlays, recognisable storefronts or movie scenes) | Most expensive per call. Track the escalation rate per type. It also reported speech in videos with no audio track, so its speech answer is not used |
 | **Response agent** (understands the message, calls tools, writes the reply) | **`deepseek/deepseek-v4.1-flash`**, pinned to a provider hosted outside China | Cheap, fast, good enough for tool calling + short replies | Check tool-call reliability and reply quality in several languages on our own tests. DeepSeek's first-party API is hosted in China, which is why user data goes to a pinned provider elsewhere. It reasons before it answers, and the reasoning counts in the output limit: an unclear message once used all of it (SAV-55), so its reasoning has its own budget (record 0020) |
 | **Embeddings** | `openai/text-embedding-3-large` with `dimensions=1024` | Queries in one language must find captions in another | Check that every returned vector has 1024 dimensions. Re-embed everything if we switch models |
 
@@ -393,7 +398,7 @@ erDiagram
 | API | Python 3.12 + FastAPI | Async, good for webhooks, easy validation with Pydantic |
 | Queue / workers | `arq` on Redis | Simple, async, retries built in. Redis also holds short-term memory |
 | DB | Postgres 16 + PostGIS + pgvector | One database for location queries, JSON filters and semantic search |
-| Models | All through OpenRouter: Gemini Decision 1 for decisions, MAI Transcribe 2 for speech (GPT Transcribe as fallback), DeepSeek V4.1 Flash for extraction + replies, Gemini 2.5 Flash for rare escalations, OpenAI `text-embedding-3-large` at 1024 dimensions | One provider and one key. See §3.9 and decision record 0008 |
+| Models | All through OpenRouter: Gemini Decision 1 for decisions, MAI Transcribe 2 for speech (GPT Transcribe as fallback), DeepSeek V4.1 Flash for extraction + replies, Gemini 2.5 Flash for escalations when the text isn't enough, OpenAI `text-embedding-3-large` at 1024 dimensions | One provider and one key. See §3.9 and decision record 0008 |
 | Media | ffmpeg and ffprobe (audio-track check, downscaled copies, stills, audio extraction), run as programs | Standard tool |
 | Object storage | A local folder in development (`MEDIA_STORAGE_DIR`), behind a `MediaStore` interface | A hosted store comes with deployment |
 | Resolvers | Google Places API (New) · TMDB API · Open Library / Google Books | Best coverage in each area. TMDB includes streaming availability per country |
@@ -466,7 +471,7 @@ Savely/
         fetch.py            # download media before links expire
         classify.py         # decision model on the video: type, is-list
         transcribe.py       # speech-to-text (when the file has an audio track), near-empty rule
-        extract.py          # text model with the type's schema; escalates to video model
+        extract.py          # text model with the type's schema; video model when text isn't enough
         resolve.py          # type's resolver + decision-model candidate choice
         embed.py
         confirm.py          # the save confirmation DM

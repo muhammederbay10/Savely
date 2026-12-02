@@ -40,6 +40,8 @@ from tests.pipeline.support import (
 )
 
 SILENT = MediaProbe(has_video=True, has_audio=False, duration_seconds=9)
+# A caption the text model reads, so a test about later steps never needs the video model.
+CAPTION = "Synthetic car review"
 IMAGE = MediaProbe(has_video=True, has_audio=False, duration_seconds=None)
 
 
@@ -136,7 +138,7 @@ async def test_a_movie_list_post_keeps_every_movie_and_skips_speech_to_text(
     assert runs["classify"].output["is_list"] is True
 
 
-async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_model(
+async def test_a_silent_reel_with_no_caption_skips_speech_to_text_and_the_text_model(
     pipeline: Pipeline, caplog: pytest.LogCaptureFixture
 ) -> None:
     pipeline.classifier.content_type = "place"
@@ -146,7 +148,6 @@ async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_mod
     }
     pipeline.tools.probe_result = SILENT
     pipeline.script(
-        extractions=[structured_reply(place_extraction(category="cafe"))],
         escalations=[
             structured_reply(
                 place_extraction(("Sign Café", None), category="cafe"),
@@ -169,11 +170,14 @@ async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_mod
     runs = await runs_of(pipeline, item_id)
     assert runs["transcribe"].output["outcome"] == "no_audio_track"
     assert runs["extract"].output["escalation"] == "found"
+    assert runs["extract"].output["escalation_reason"] == "no_text"
+    assert pipeline.text_model.requests == []
     indexed = next(record for record in caplog.records if record.message == "saved_item_indexed")
     assert indexed.escalated is True
-    # Text model, escalation, and three decisions: the type, and the privacy gate
-    # of the new category and tag. The fake embedder reports no charge.
-    assert indexed.cost_usd == pytest.approx(0.0002 + 0.004 + 3 * 0.0001)
+    # With no caption and no speech the text model is skipped (SAV-64): the
+    # escalation, and three decisions: the type, and the privacy gate of the new
+    # category and tag. The fake embedder reports no charge.
+    assert indexed.cost_usd == pytest.approx(0.004 + 3 * 0.0001)
     assert indexed.unpriced_model_calls == 3
     assert indexed.type == "place"
 
@@ -349,7 +353,7 @@ async def test_the_confirmation_is_marked_started_before_it_is_sent(pipeline: Pi
         extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
     messenger.item_id = item_id
 
     await pipeline.indexer().index(user_id, item_id)
@@ -368,7 +372,7 @@ async def test_a_user_without_a_known_language_is_confirmed_in_english(
         extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions, language=None)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     await pipeline.indexer().index(user_id, item_id)
 
@@ -570,7 +574,8 @@ async def test_a_named_item_that_recovers_after_a_retry_gets_only_its_save_confi
         extractions=[outage, structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id), collection="Food")
+    event = capture_event(user_id, caption=CAPTION)
+    item_id = await add_item(pipeline.sessions, pipeline, event, collection="Food")
 
     with pytest.raises(RetryLaterError):
         await pipeline.indexer().index(user_id, item_id)

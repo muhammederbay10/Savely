@@ -19,6 +19,7 @@ from typing import Final
 _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     "classify_input": frozenset({"caption", "collection"}),
     "extraction_input": frozenset({"caption", "collection", "transcript"}),
+    "type_check_input": frozenset({"caption", "collection", "summary", "category", "tags"}),
     "vocabulary_match_question": frozenset({"field"}),
     "vocabulary_input": frozenset({"field", "wording"}),
 }
@@ -34,11 +35,16 @@ class PipelinePrompts:
         classify_none_option: Decision model: the "none of these" option.
         classify_is_list_question: Decision model: does the post list several things?
         classify_input: The text next to the media; `{caption}` and `{collection}`.
+        type_check_input: What the decision model reads when it checks a built-in
+            type again after the video model described the post: `{caption}`,
+            `{collection}`, and the video model's `{summary}`, `{category}` and `{tags}`.
         extraction_system: Text model: the rules of extraction.
         extraction_input: The post as the text model reads it; `{collection}`,
             `{caption}` and `{transcript}`.
         escalation_system: Video model: what to add to the rules of extraction
             when it watches the media itself.
+        describes_post_field: Both models: what the `describes_post` answer
+            next to the extraction means.
         missing_value: What stands for a caption, collection or transcript the
             post does not have.
         privacy_gate_question: Decision model: is the wording generic, with
@@ -55,9 +61,11 @@ class PipelinePrompts:
     classify_none_option: str
     classify_is_list_question: str
     classify_input: str
+    type_check_input: str
     extraction_system: str
     extraction_input: str
     escalation_system: str
+    describes_post_field: str
     missing_value: str
     privacy_gate_question: str
     vocabulary_match_question: str
@@ -100,8 +108,10 @@ def _placeholders(field_name: str, text: str) -> frozenset[str]:
 # Approved by Muhammed on SAV-14 on 18 Nov 2026 (P1 and P2). The privacy-gate
 # question is the one in docs/ARCHITECTURE.md §3.4, word for word. Change the
 # version with any change to the wording, and score the change on the eval set.
+# SAV-64 (2 Dec 2026) added the type check, the describes-post answer and the
+# video model's describing rule, from the owner-approved design.
 PIPELINE_PROMPTS: Final = PipelinePrompts(
-    version="2026-11-18.1",
+    version="2026-12-02.1",
     classify_type_question=(
         "What kind of saved post is this? Look at the video or image and read the caption. "
         "Pick the kind that fits, or 'none of these' if no kind fits well. "
@@ -113,6 +123,10 @@ PIPELINE_PROMPTS: Final = PipelinePrompts(
         "places, movies or tips) rather than one?"
     ),
     classify_input="Caption: {caption}\nCollection: {collection}",
+    type_check_input=(
+        "Caption: {caption}\nCollection: {collection}\n"
+        "What the video shows: {summary}\nCategory: {category}\nTags: {tags}"
+    ),
     extraction_system=(
         "You read one saved social-media post and fill in a JSON object that follows the "
         "schema. Use only what the collection name, caption and transcript say. Never invent "
@@ -123,9 +137,17 @@ PIPELINE_PROMPTS: Final = PipelinePrompts(
     ),
     extraction_input="Collection: {collection}\nCaption: {caption}\nTranscript: {transcript}",
     escalation_system=(
-        "The caption and speech did not name it. Look at the media itself, including text on "
+        "The caption and speech were not enough. Look at the media itself, including text on "
         "screen, signs, logos and recognisable scenes. Only name what you can actually see or "
-        "hear. Leave the list empty if you can't identify anything."
+        "hear; never guess a name, venue, team, player or title. When nothing is named, still "
+        "describe what the media shows: the summary says what happens in it, and the category "
+        "says what it is in a few plain words, e.g. 'nature video' or 'football match'. Leave "
+        "any list of named things empty if you can't identify anything."
+    ),
+    describes_post_field=(
+        "True if what you were given shows what the post is about, so the summary and "
+        "category describe it. False if it doesn't, e.g. there is no text, or only emojis, "
+        "hashtags, a song line or a joke without context."
     ),
     missing_value="(none)",
     privacy_gate_question=(

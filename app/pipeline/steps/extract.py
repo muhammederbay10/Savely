@@ -1,25 +1,38 @@
-"""Step 4, extract: the text model fills in the type's schema, with a rare video escalation.
+"""Step 4, extract: the text model fills in the schema; the video model when text is not enough.
 
 The text model reads the collection hint, caption and transcript and fills in
 the schema the registry gives for the item's type, or the shared schema
 (summary, category, tags) for an item with no built-in type. A list post gets
-several entities.
+several entities. Next to the schema, both models answer `describes_post`:
+whether what they were given shows what the post is about. That answer is
+never stored.
 
-**Escalation** (`docs/ARCHITECTURE.md` §3.3): when the type has a resolver,
-so it needs an entity, and the text named none, the escalation model watches
-the stored video or image itself (for example a silent reel whose only
-information is a text overlay) and fills in the same schema. A mention without
-a name, such as a venue the post only places in an area, does not count as
-named, so it escalates too.
+**The video model** (`docs/ARCHITECTURE.md` §3.3, decision record 0023) watches
+the stored video or image itself, with the same text, and fills in the same
+schema. It is asked at most once, only when there is stored media, and only
+when the text isn't enough (`EscalationReason`):
 
-The video model reads the caption and transcript as well as the media, so its
-answer replaces the text model's whenever it is usable: when it names an entity
-(`FOUND`), and also when it names none but lists a mention that says something,
-such as an unnamed venue with its area or cuisine (`NOT_FOUND`, answer kept).
-Only an empty answer, with no mention or only mentions whose every field is
-null, keeps the text model's answer (`NOT_FOUND`). A reply that breaks the
-schema fails the step, as the text model's does. A reel shared by DM has no
-stored media, so it can't be escalated; its unnamed mentions are kept.
+- `NO_TEXT`: the post has no caption and no transcript. The text model is
+  skipped, because it would only read the collection hint the video model
+  reads too.
+- `TEXT_NOT_DESCRIPTIVE`: the text model answered `describes_post=false`,
+  e.g. a caption of only emojis or hashtags.
+- `NO_NAMED_ENTITY`: the type has a resolver, so it needs an entity, and the
+  text named none. A mention without a name, such as a venue the post only
+  places in an area, does not count as named.
+
+Text that describes the post, and names an entity when the type has a
+resolver, never reaches the video model.
+
+**What is kept.** The video model's answer is usable when it names an entity
+(`FOUND`), lists a mention that says something, such as an unnamed venue with
+its area (SAV-49), or describes the post (`describes_post=true`), e.g. a
+"nature video" with no venue. A usable answer replaces the text model's. An
+answer that is none of these keeps the text model's (`NOT_FOUND`); when there
+is no text answer (`NO_TEXT`), the video model's answer is the only one and is
+stored. A reply that breaks the schema fails the step, as the text model's
+does. A reel shared by DM has no stored media, so it is never escalated
+(`NO_MEDIA`); its unnamed mentions are kept.
 
 A reply that doesn't follow the schema is an error, and the job is tried again.
 Its content is never quoted in the error.
@@ -28,9 +41,10 @@ Its content is never quoted in the error.
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from typing import Final, Self
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError, create_model
 
 from app.models.base import (
     ContentPart,
@@ -53,6 +67,10 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_NAME: Final = "saved_post_extraction"
 _SECTION_BREAK: Final = "\n\n"
+# The answer next to the type's schema: does what the model was given show
+# what the post is about? It is asked, never stored (`_with_describes_post`
+# declares it by this name).
+DESCRIBES_POST_FIELD: Final = "describes_post"
 
 
 class Escalation(StrEnum):
@@ -69,6 +87,14 @@ class Escalation(StrEnum):
         return self in {Escalation.FOUND, Escalation.NOT_FOUND}
 
 
+class EscalationReason(StrEnum):
+    """Why the text wasn't enough, so the video model was needed."""
+
+    NO_TEXT = "no_text"
+    TEXT_NOT_DESCRIPTIVE = "text_not_descriptive"
+    NO_NAMED_ENTITY = "no_named_entity"
+
+
 class ExtractionOutputError(ModelResponseError):
     """The model's reply was not an object that follows the extraction schema."""
 
@@ -80,16 +106,29 @@ class ExtractionResult:
     Attributes:
         document: The extraction, checked against the schema, as JSON.
         escalation: Whether the escalation ran and what it found.
-        text_model: The text model that answered.
+        text_model: The text model that answered; `None` when it was skipped
+            because the post has no text.
         escalation_model: The escalation model that answered, if it was asked.
         costs: The charges of the text and escalation calls.
+        escalation_reason: Why the text wasn't enough; `None` when it was.
+        kept_escalation: Whether the document is the video model's usable answer.
     """
 
     document: dict[str, object]
     escalation: Escalation
-    text_model: str
+    text_model: str | None
     escalation_model: str | None
     costs: CallCosts
+    escalation_reason: EscalationReason | None
+    kept_escalation: bool
+
+    @property
+    def described_without_entity(self) -> bool:
+        """Return whether the kept answer is the video model's, and names no entity.
+
+        Only then may what the video showed change the item's built-in type.
+        """
+        return self.kept_escalation and self.escalation is Escalation.NOT_FOUND
 
     def to_output(self, prompts_version: str) -> dict[str, object]:
         """Return the step's output for `enrichment_run.output`.
@@ -108,6 +147,8 @@ class ExtractionResult:
             "escalation_model": self.escalation_model,
             "costs": self.costs.to_output(),
             "prompts_version": prompts_version,
+            "escalation_reason": self.escalation_reason,
+            "kept_escalation": self.kept_escalation,
         }
 
     @classmethod
@@ -116,6 +157,9 @@ class ExtractionResult:
 
         Args:
             output: What `to_output` returned.
+
+        An output written before SAV-64 has no reason and no kept answer, and
+        is read as one whose video answer, if any, was not kept.
 
         Returns:
             The extraction result.
@@ -128,13 +172,30 @@ class ExtractionResult:
             raise ValueError("the extract step's output has no document")
         text_model = output.get("text_model")
         escalation_model = output.get("escalation_model")
+        reason = output.get("escalation_reason")
         return cls(
             document=document,
             escalation=Escalation(str(output.get("escalation"))),
-            text_model=text_model if isinstance(text_model, str) else "",
+            text_model=text_model if isinstance(text_model, str) else None,
             escalation_model=escalation_model if isinstance(escalation_model, str) else None,
             costs=CallCosts.from_output(output.get("costs")),
+            escalation_reason=EscalationReason(reason) if isinstance(reason, str) else None,
+            kept_escalation=output.get("kept_escalation") is True,
         )
+
+
+@dataclass(frozen=True)
+class _Reply:
+    """One model's checked answer: the extraction, and whether it describes the post."""
+
+    extraction: Extraction
+    describes_post: bool
+    model: str
+    costs: CallCosts
+
+    def document(self) -> dict[str, object]:
+        """Return the extraction as JSON, without the `describes_post` answer."""
+        return self.extraction.model_dump(mode="json", exclude={DESCRIBES_POST_FIELD})
 
 
 @dataclass(frozen=True)
@@ -153,7 +214,7 @@ class PostText:
 
 
 class Extractor:
-    """Runs the text model with the type's schema, and the escalation when needed."""
+    """Runs the text model with the type's schema, and the video model when text isn't enough."""
 
     def __init__(
         self,
@@ -193,56 +254,79 @@ class Extractor:
         Args:
             type_name: The built-in type, or `None` for an item without one.
             post: The text to read.
-            media: What the fetch step kept, for the escalation.
+            media: What the fetch step kept, for the video model.
 
         Returns:
-            The checked extraction, and whether the escalation ran.
+            The checked extraction, and whether and why the video model ran.
 
         Raises:
             ModelError: If a model call failed, or its reply didn't follow the schema.
             MediaNotFoundError: If the stored media for an escalation is gone.
         """
-        schema = self._registry.extraction_schema(type_name)
+        schema = _with_describes_post(
+            self._registry.extraction_schema(type_name), self._prompts.describes_post_field
+        )
         input_text = self._input_text(post)
-        text_reply = await self._ask(
+        has_media = media.kind is not None and media.media_key is not None
+        if has_media and post.caption is None and post.transcript is None:
+            return await self._escalate(
+                type_name, schema, input_text, media, EscalationReason.NO_TEXT, text=None
+            )
+        text = await self._ask(
             self._text_generator, self._prompts.extraction_system, [input_text], schema
         )
-        extraction, model, costs = text_reply
-        if not _needs_escalation(self._registry, type_name, extraction):
-            return ExtractionResult(
-                document=extraction.model_dump(mode="json"),
-                escalation=Escalation.NOT_NEEDED,
-                text_model=model,
-                escalation_model=None,
-                costs=costs,
+        reason = _escalation_reason(self._registry, type_name, text)
+        if reason is None:
+            return _result(text, Escalation.NOT_NEEDED, text_model=text.model, costs=text.costs)
+        if not has_media:
+            logger.info(
+                "extraction_escalation_without_media", extra={"type": type_name, "reason": reason}
             )
-        if media.kind is None or media.media_key is None:
-            logger.info("extraction_escalation_without_media", extra={"type": type_name})
-            return ExtractionResult(
-                document=extraction.model_dump(mode="json"),
-                escalation=Escalation.NO_MEDIA,
-                text_model=model,
-                escalation_model=None,
-                costs=costs,
+            return _result(
+                text,
+                Escalation.NO_MEDIA,
+                text_model=text.model,
+                costs=text.costs,
+                reason=reason,
             )
-        escalated, escalation_model, escalation_costs = await self._ask(
+        return await self._escalate(type_name, schema, input_text, media, reason, text=text)
+
+    async def _escalate(
+        self,
+        type_name: str | None,
+        schema: type[Extraction],
+        input_text: str,
+        media: StoredMedia,
+        reason: EscalationReason,
+        *,
+        text: _Reply | None,
+    ) -> ExtractionResult:
+        seen = await self._ask(
             self._escalation_generator,
             self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
             [input_text, await self._media_part(media)],
             schema,
         )
-        found = not _needs_escalation(self._registry, type_name, escalated)
-        kept = found or _has_informative_mention(escalated)
+        found = _names_entity(seen.extraction)
+        kept = found or seen.describes_post or _has_informative_mention(seen.extraction)
         logger.info(
             "extraction_escalated",
-            extra={"type": type_name, "found_entity": found, "kept_escalation": kept},
+            extra={
+                "type": type_name,
+                "reason": reason,
+                "found_entity": found,
+                "kept_escalation": kept,
+            },
         )
-        return ExtractionResult(
-            document=(escalated if kept else extraction).model_dump(mode="json"),
-            escalation=Escalation.FOUND if found else Escalation.NOT_FOUND,
-            text_model=model,
-            escalation_model=escalation_model,
-            costs=costs + escalation_costs,
+        costs = seen.costs if text is None else text.costs + seen.costs
+        return _result(
+            seen if kept or text is None else text,
+            Escalation.FOUND if found else Escalation.NOT_FOUND,
+            text_model=None if text is None else text.model,
+            costs=costs,
+            reason=reason,
+            escalation_model=seen.model,
+            kept_escalation=kept,
         )
 
     def _input_text(self, post: PostText) -> str:
@@ -267,7 +351,7 @@ class Extractor:
         system: str,
         content: list[ContentPart],
         schema: type[Extraction],
-    ) -> tuple[Extraction, str, CallCosts]:
+    ) -> _Reply:
         result = await generator.generate(
             GenerationRequest(
                 messages=[
@@ -296,7 +380,63 @@ class Extractor:
                 operation="generate",
                 model=result.model,
             ) from None
-        return extraction, result.model, CallCosts().add(result.cost_usd)
+        return _Reply(
+            extraction=extraction,
+            describes_post=getattr(extraction, DESCRIBES_POST_FIELD),
+            model=result.model,
+            costs=CallCosts().add(result.cost_usd),
+        )
+
+
+def _result(
+    reply: _Reply,
+    escalation: Escalation,
+    *,
+    text_model: str | None,
+    costs: CallCosts,
+    reason: EscalationReason | None = None,
+    escalation_model: str | None = None,
+    kept_escalation: bool = False,
+) -> ExtractionResult:
+    return ExtractionResult(
+        document=reply.document(),
+        escalation=escalation,
+        text_model=text_model,
+        escalation_model=escalation_model,
+        costs=costs,
+        escalation_reason=reason,
+        kept_escalation=kept_escalation,
+    )
+
+
+@cache
+def _with_describes_post(schema: type[Extraction], description: str) -> type[Extraction]:
+    """Return the type's schema with the `describes_post` answer added, so one call gives both."""
+    return create_model(
+        schema.__name__,
+        __base__=schema,
+        __module__=schema.__module__,
+        describes_post=(bool, Field(description=description)),
+    )
+
+
+def _escalation_reason(
+    registry: ContentTypeRegistry, type_name: str | None, text: _Reply
+) -> EscalationReason | None:
+    """Say why the text model's answer isn't enough, or `None` when it is."""
+    if not text.describes_post:
+        return EscalationReason.TEXT_NOT_DESCRIPTIVE
+    needs_entity = type_name is not None and registry.get(type_name).resolver is not None
+    if needs_entity and not _names_entity(text.extraction):
+        return EscalationReason.NO_NAMED_ENTITY
+    return None
+
+
+def _names_entity(extraction: Extraction) -> bool:
+    """Whether the extraction names at least one entity a resolver can look up."""
+    return isinstance(extraction, EntityExtraction) and any(
+        mention.is_named() for mention in extraction.entities
+    )
 
 
 def _has_informative_mention(extraction: Extraction) -> bool:
@@ -304,13 +444,3 @@ def _has_informative_mention(extraction: Extraction) -> bool:
     if not isinstance(extraction, EntityExtraction):
         return False
     return any(mention.model_dump(exclude_none=True) for mention in extraction.entities)
-
-
-def _needs_escalation(
-    registry: ContentTypeRegistry, type_name: str | None, extraction: Extraction
-) -> bool:
-    if type_name is None or registry.get(type_name).resolver is None:
-        return False
-    if not isinstance(extraction, EntityExtraction):
-        return False
-    return not any(mention.is_named() for mention in extraction.entities)

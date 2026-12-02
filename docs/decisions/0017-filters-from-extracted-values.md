@@ -106,7 +106,7 @@ Muhammed decided on 1 Dec 2026 to keep what the video model saw even when it fin
 
 - **Keep only a named answer** (before this update): it discards a correct category and area whenever the post never says the venue's name.
 - **Merge the two answers field by field**: there is no reliable rule for which model is right on each field. The video model already reads the same text, so its answer is taken as a whole.
-- **Make the video model a tool the pipeline calls whenever the text isn't enough**: Muhammed's wider plan, out of scope here; its model choice is being compared separately.
+- **Make the video model a tool the pipeline calls whenever the text isn't enough**: Muhammed's wider plan, out of scope here; its model choice is being compared separately. SAV-64 does this; see [record 0023](0023-video-model-when-text-is-not-enough.md).
 
 ### Consequences
 

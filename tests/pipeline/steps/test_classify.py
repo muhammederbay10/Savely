@@ -1,4 +1,4 @@
-"""Classify: one decision call for the type (or none) and is-list, and no speech question."""
+"""Classify: one decision call for the type (or none) and is-list; the type check after video."""
 
 import pytest
 
@@ -10,8 +10,9 @@ from app.pipeline.steps.classify import (
     Classification,
     PostClassifier,
 )
+from app.types.base import Extraction
 from app.types.registry import CONTENT_TYPES, ContentTypeRegistry
-from tests.pipeline.support import TEST_PROMPTS, ScriptedClassifier
+from tests.pipeline.support import DECISION_MODEL, TEST_PROMPTS, ScriptedClassifier
 
 IS_LIST_MIN_PROBABILITY = 0.5
 VIDEO = Video(data=b"synthetic video", mime_type="video/mp4")
@@ -101,3 +102,71 @@ def test_a_type_named_like_the_none_option_is_refused() -> None:
 
     with pytest.raises(ValueError, match="none"):
         PostClassifier(ScriptedClassifier(), clashing, TEST_PROMPTS, is_list_min_probability=0.5)
+
+
+# --- SAV-64: the type check after the video model described the post ---------------
+
+SCENERY = Extraction(
+    summary="A synthetic drone shot over a lake between mountains.",
+    category="nature video",
+    tags=("mountains", "lake"),
+)
+
+
+async def test_the_type_check_asks_only_the_type_question_with_what_the_video_showed() -> None:
+    classifier = ScriptedClassifier(content_type="place", checked_type=NONE_OF_THESE)
+
+    check = await post_classifier(classifier).check_type("place", SCENERY, None, "Trips")
+
+    [(state, questions)] = classifier.calls
+    assert state == (
+        "caption=(none)\ncollection=Trips\n"
+        "summary=A synthetic drone shot over a lake between mountains.\n"
+        "category=nature video\ntags=mountains, lake",
+    )
+    assert [question.key for question in questions] == [TYPE_QUESTION_KEY]
+    assert isinstance(questions[0], ChoiceQuestion)
+    assert set(questions[0].options) == {t.name for t in CONTENT_TYPES.all()} | {NONE_OF_THESE}
+    assert not check.kept
+    assert (check.choice, check.probability) == (NONE_OF_THESE, 0.9)
+    assert check.costs.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("checked_type", "kept"),
+    [
+        pytest.param("place", True, id="same-type-stays"),
+        pytest.param(NONE_OF_THESE, False, id="none-drops-it"),
+        pytest.param("movie", False, id="another-type-drops-it-to-none"),
+    ],
+)
+async def test_the_type_stays_only_if_the_check_picks_it_again(
+    checked_type: str, kept: bool
+) -> None:
+    classifier = ScriptedClassifier(content_type="place", checked_type=checked_type)
+
+    check = await post_classifier(classifier).check_type("place", SCENERY, "x", None)
+
+    assert check.kept is kept
+
+
+async def test_an_unanswered_type_check_keeps_the_type() -> None:
+    classifier = ScriptedClassifier(content_type="place", unanswered={TYPE_QUESTION_KEY})
+
+    check = await post_classifier(classifier).check_type("place", SCENERY, None, None)
+
+    assert check.kept
+    assert check.choice is None and check.probability is None
+
+
+async def test_the_type_check_output_holds_no_post_content() -> None:
+    classifier = ScriptedClassifier(content_type="place", checked_type=NONE_OF_THESE)
+
+    check = await post_classifier(classifier).check_type("place", SCENERY, "x", None)
+
+    assert check.to_output() == {
+        "kept": False,
+        "choice": NONE_OF_THESE,
+        "probability": 0.9,
+        "model": DECISION_MODEL,
+    }

@@ -11,6 +11,14 @@ user's collection hint, and answers two questions in one call
 
 It is not asked whether the post has speech: an audio track and the transcript
 decide that (decision record 0008).
+
+**The type check** (decision record 0023). When the video model described a
+post of a built-in type without naming an entity, e.g. a landscape reel the
+first pass took for a place, the decision model is asked the same type
+question once more, text only, with what the video model saw. The type stays
+only if it picks the same type again; any other answer drops it to none, and
+the post keeps its open category. It never moves a post to another built-in
+type, and a post without one is never checked.
 """
 
 import logging
@@ -29,6 +37,7 @@ from app.models.base import (
 )
 from app.pipeline.costs import CallCosts
 from app.pipeline.prompts import PipelinePrompts
+from app.types.base import Extraction
 from app.types.registry import ContentTypeRegistry
 
 logger = logging.getLogger(__name__)
@@ -107,6 +116,39 @@ class Classification:
         )
 
 
+@dataclass(frozen=True)
+class TypeCheck:
+    """The decision model's second answer about a built-in type, after the video model.
+
+    Attributes:
+        kept: Whether the type stays; `False` drops it to none.
+        choice: The option the model picked, or `None` when it left the
+            question unanswered, which keeps the type.
+        probability: The probability of the picked option; `None` when unanswered.
+        model: The model that answered.
+        costs: The call's charge.
+    """
+
+    kept: bool
+    choice: str | None
+    probability: float | None
+    model: str
+    costs: CallCosts
+
+    def to_output(self) -> dict[str, object]:
+        """Return the check for the normalize step's output.
+
+        Returns:
+            A JSON object with every attribute but the costs, which the step counts.
+        """
+        return {
+            "kept": self.kept,
+            "choice": self.choice,
+            "probability": self.probability,
+            "model": self.model,
+        }
+
+
 class PostClassifier:
     """Asks the decision model for a post's built-in type and whether it is a list."""
 
@@ -157,7 +199,9 @@ class PostClassifier:
             caption=caption or self._prompts.missing_value,
             collection=collection or self._prompts.missing_value,
         )
-        result = await self._classifier.decide([*media, text], self._questions())
+        result = await self._classifier.decide(
+            [*media, text], [self._type_question(), self._is_list_question()]
+        )
         type_answer = result.answers[TYPE_QUESTION_KEY]
         is_list_answer = result.answers[IS_LIST_QUESTION_KEY]
         classification = Classification(
@@ -179,21 +223,62 @@ class PostClassifier:
             )
         return classification
 
-    def _questions(self) -> list[ChoiceQuestion | YesNoQuestion]:
+    async def check_type(
+        self, type_name: str, seen: Extraction, caption: str | None, collection: str | None
+    ) -> TypeCheck:
+        """Ask the type question again, text only, with what the video model saw.
+
+        Args:
+            type_name: The built-in type the first pass chose.
+            seen: The video model's summary, open category and tags.
+            caption: The post's caption, if any.
+            collection: The user's collection hint, in their own words, if any.
+
+        Returns:
+            Whether the type stays, and the model's answer.
+
+        Raises:
+            ModelError: If the decision call failed.
+        """
+        missing = self._prompts.missing_value
+        text = self._prompts.type_check_input.format(
+            caption=caption or missing,
+            collection=collection or missing,
+            summary=seen.summary,
+            category=seen.category,
+            tags=", ".join(seen.tags) or missing,
+        )
+        result = await self._classifier.decide([text], [self._type_question()])
+        answer = result.answers[TYPE_QUESTION_KEY]
+        choice = answer.choice if isinstance(answer, ChoiceAnswer) else None
+        check = TypeCheck(
+            kept=choice is None or choice == type_name,
+            choice=choice,
+            probability=_choice_probability(answer),
+            model=result.model,
+            costs=CallCosts().add(result.cost_usd),
+        )
+        logger.info(
+            "classification_type_checked",
+            extra={"type": type_name, "kept": check.kept, "choice": check.choice},
+        )
+        return check
+
+    def _type_question(self) -> ChoiceQuestion:
         options = {
             content_type.name: content_type.description for content_type in self._registry.all()
         }
         options[NONE_OF_THESE] = self._prompts.classify_none_option
-        return [
-            ChoiceQuestion(
-                key=TYPE_QUESTION_KEY,
-                instructions=self._prompts.classify_type_question,
-                options=options,
-            ),
-            YesNoQuestion(
-                key=IS_LIST_QUESTION_KEY, instructions=self._prompts.classify_is_list_question
-            ),
-        ]
+        return ChoiceQuestion(
+            key=TYPE_QUESTION_KEY,
+            instructions=self._prompts.classify_type_question,
+            options=options,
+        )
+
+    def _is_list_question(self) -> YesNoQuestion:
+        return YesNoQuestion(
+            key=IS_LIST_QUESTION_KEY, instructions=self._prompts.classify_is_list_question
+        )
 
 
 def _chosen_type(answer: object) -> str | None:
