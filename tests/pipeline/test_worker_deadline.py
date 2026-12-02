@@ -5,9 +5,11 @@ read, so a slow start-up uses it up too. Recording a failure then has its own
 allowance, and a clean-up reserve is kept free; arq's own limit is longer than
 all three. What a job can't write (the owner's row stays locked), the
 stuck-item sweeper repairs later from Postgres. The tests hold the owner's row
-lock from another connection, as "delete my data" does, and release it at a
-point they choose (a run starting, a worker stopping), never after a fixed
-time, so how fast the machine is changes only how long a test takes.
+lock from another connection, as "delete my data" does. The start/retry and
+sweep tests release it at a point they choose (a run starting, a worker
+stopping); the delayed-start test holds it for a fixed 0.3 s. The runs still
+have real deadlines, so a run that should get through must finish inside its
+budget.
 
 These tests need Postgres with PostGIS and pgvector (`TEST_DATABASE_ADMIN_URL`)
 and Redis (`TEST_REDIS_URL`).
@@ -203,10 +205,11 @@ async def test_a_start_stalled_by_the_owners_lock_is_retried_before_arq_cancels_
     # after the lock is gone, so it has its whole budget, and gets through.
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    # Queued before the lock, so a queue that fails leaves no row locked.
+    await queue_index_job(job_queue, user_id, item_id)
     lock = OwnerLock(committed_engine, user_id)
     await lock.hold()
     payloads = UnlockingPayloads(pipeline.payloads, lock, on_read=3)
-    await queue_index_job(job_queue, user_id, item_id)
     job_timeout_seconds = 1.0
 
     try:
