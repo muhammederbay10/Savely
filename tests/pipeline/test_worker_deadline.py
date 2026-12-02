@@ -418,11 +418,22 @@ async def test_a_job_arq_gave_up_on_is_requeued_by_a_later_sweep_and_resumes(
     report = await pipeline.sweeper(job_queue, max_tries=2).sweep()
     assert report.requeued == 1
 
+    # How fast the recovered run is isn't what this test checks, so it gets the
+    # standard test budget rather than the short one that stranded the item.
+    standard = pipeline_settings()
     await run_burst_worker(
         settings,
         ingestion_redis,
-        pipeline.indexer(run_deadline_seconds=0.4, failure_recording_seconds=0.3, max_tries=2),
-        **budget,
+        pipeline.indexer(
+            run_deadline_seconds=standard.indexing_run_deadline_seconds,
+            failure_recording_seconds=standard.indexing_failure_recording_seconds,
+            max_tries=2,
+        ),
+        max_tries=2,
+        run_deadline_seconds=standard.indexing_run_deadline_seconds,
+        recording_seconds=standard.indexing_failure_recording_seconds,
+        cleanup_reserve_seconds=standard.indexing_cleanup_reserve_seconds,
+        job_timeout_seconds=standard.indexing_job_timeout_seconds,
     )
 
     done = await load(pipeline.sessions, item_id)
