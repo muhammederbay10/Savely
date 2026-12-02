@@ -145,7 +145,7 @@ GitHub Actions runs the same checks on every pull request to `main` and every pu
 | | `ruff check` | `ruff check .` | When required |
 | | `mypy` | `mypy app` | When required |
 | | `pytest` | `pytest --cov --cov-report=term-missing` with Postgres, Redis and ffmpeg | When required |
-| `PR title` (`pr-title.yml`) | `PR title` | The title starts with `feat:`, `fix:`, `docs:`, `test:`, `refactor:` or `chore:` (a scope like `fix(search):` and `!` are allowed) | When required |
+| `PR title` (`pr-title.yml`) | `PR title` | The title is `<type>(SAV-N): <summary>`: a type `feat`, `fix`, `docs`, `test`, `refactor` or `chore`, the ticket key as the scope and an optional `!`, e.g. `fix(SAV-55): let the model write chat wording` | When required |
 | `Mutation testing` (`mutation.yml`) | `mutation (changed files)` | Mutates the pull request's changed files under `app/` | No, report-only |
 | | `mutation (all of app)` | Mutates all of `app/`, every Monday and by hand | No, report-only |
 
