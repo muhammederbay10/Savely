@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.replies.messenger import MessengerError, OutgoingMessage, SendStatus
 from app.agent.replies.quoting import Messenger, send_quoting
+from app.agent.replies.templates import FALLBACK_LANGUAGE
 from app.db.models import SavedItem, User
 from app.pipeline.recovery.notice_wording import FailureNoticeWriter
 from app.pipeline.recovery.runs import (
@@ -69,7 +70,6 @@ from app.pipeline.recovery.runs import (
     record_step,
 )
 from app.pipeline.steps.confirm import (
-    FALLBACK_LANGUAGE,
     Confirmation,
     ConfirmationStatus,
     LanguageChoice,

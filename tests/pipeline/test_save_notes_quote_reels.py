@@ -22,7 +22,13 @@ from app.pipeline.indexer import IndexOutcome
 from tests.agent.support import build_messenger, json_response, sent
 from tests.pipeline.harness import Pipeline, add_item, add_user
 from tests.pipeline.notices import notice_text
-from tests.pipeline.support import capture_event, open_extraction, structured_reply, transcript
+from tests.pipeline.support import (
+    SAVE_NOTE,
+    capture_event,
+    open_extraction,
+    structured_reply,
+    transcript,
+)
 
 REELS_IN_A_ROW = 3
 COLLECTION_SAVE_WEBHOOK = (
@@ -72,7 +78,7 @@ async def test_three_reels_in_a_row_each_get_a_confirmation_quoting_their_own_re
         await pipeline.indexer().index(user_id, item_id)
 
     assert pipeline.messenger.replied_to == [event.source_message_id for event in reversed(events)]
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved as car review"] * 3
+    assert [text for _, text in pipeline.messenger.sent] == [SAVE_NOTE] * 3
     for item_id in item_ids:
         assert (await confirm_output(pipeline, item_id))["quote"] == "quoted"
 

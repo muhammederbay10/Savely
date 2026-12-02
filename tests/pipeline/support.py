@@ -31,6 +31,7 @@ from app.models.base import (
 from app.pipeline.media.tools import MediaProbe, MediaTools
 from app.pipeline.prompts import PipelinePrompts
 from app.pipeline.steps.classify import IS_LIST_QUESTION_KEY, NONE_OF_THESE, TYPE_QUESTION_KEY
+from app.pipeline.steps.extract import SAVE_NOTE_FIELD
 from app.pipeline.vocabulary.normalize import (
     MATCH_QUESTION_KEY,
     NEW_VALUE_OPTION,
@@ -44,7 +45,11 @@ TEST_PROMPTS = PipelinePrompts(
     classify_is_list_question="test: is it a list?",
     classify_input="caption={caption}\ncollection={collection}",
     extraction_system="test: extract",
-    extraction_input="collection={collection}\ncaption={caption}\ntranscript={transcript}",
+    extraction_input=(
+        "note_language={note_language}\ncollection={collection}\ncaption={caption}\n"
+        "transcript={transcript}"
+    ),
+    save_note_description="test: the save note",
     escalation_system="test: watch the media",
     missing_value="(none)",
     privacy_gate_question="test: is it generic?",
@@ -61,6 +66,8 @@ FALLBACK_STT_MODEL = "fake/gpt-transcribe"
 MEDIA_URL = (
     "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=18000000000000901&signature=FAKE"
 )
+# What the fake text model writes as the save note, unless a test says otherwise.
+SAVE_NOTE = "Saved: Synthetic Place, a synthetic café"
 SHARED_AT = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
 VIDEO_BYTES = b"synthetic original video"
 # Longer than any deadline a test sets: a stalled model call never finishes by itself.
@@ -226,8 +233,27 @@ class MediaServer:
 
 
 def structured_reply(
+    document: Mapping[str, object],
+    *,
+    save_note: str | None = SAVE_NOTE,
+    model: str = TEXT_MODEL,
+    cost_usd: float | None = 0.0002,
+) -> GenerationResult:
+    """An extraction reply: the type's document, with the save note the model wrote next to it."""
+    return GenerationResult(
+        text="",
+        structured={**document, SAVE_NOTE_FIELD: save_note},
+        tool_calls=(),
+        finish_reason="stop",
+        model=model,
+        cost_usd=cost_usd,
+    )
+
+
+def reply_without_save_note(
     document: Mapping[str, object], *, model: str = TEXT_MODEL, cost_usd: float | None = 0.0002
 ) -> GenerationResult:
+    """An extraction reply whose JSON leaves the `save_note` key out altogether."""
     return GenerationResult(
         text="",
         structured=dict(document),
@@ -348,6 +374,7 @@ def pipeline_settings(**overrides: object) -> PipelineSettings:
         "vocab_max_value_length": 40,
         "vocab_phone_min_digits": 7,
         "vocab_match_candidates": 3,
+        "vocab_normalize_concurrency": 4,
         "indexing_concurrency": 1,
         "indexing_max_tries": 3,
         "indexing_retry_delay_seconds": 0.01,

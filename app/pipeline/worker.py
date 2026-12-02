@@ -32,11 +32,17 @@ is kept free for stopping a media tool and rolling back. arq's own limit,
 `INDEXING_JOB_TIMEOUT_SECONDS`, is longer than the three together and only a
 backstop.
 
+**Timing** (SAV-40). Each run logs `indexing_job_started` with how long it
+waited in the queue, and every model call logs its duration
+(`app.models.timed`); the indexer times the steps (`docs/development.md`,
+"Timing").
+
 The job's arguments are ids, and its result is the outcome's name, so neither
 holds a caption, a link or any other content.
 """
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -58,9 +64,9 @@ from app.config.messenger import get_messenger_settings
 from app.config.models import get_model_settings
 from app.config.pipeline import PipelineSettings, get_pipeline_settings
 from app.db.session import create_engine, create_session_factory
-from app.ingestion.jobs import INDEX_SAVED_ITEM_JOB, INDEXING_QUEUE, ArqJobQueue
-from app.logging_config import configure_logging
-from app.models.factory import build_model_clients, open_http_client
+from app.ingestion.jobs import INDEX_SAVED_ITEM_JOB, INDEXING_QUEUE, ArqJobQueue, queue_waits
+from app.logging_config import configure_logging, log_context
+from app.models.factory import build_model_clients, open_http_client, timed_model_clients
 from app.pipeline.indexer import ItemIndexer, PipelineSteps, RetryLaterError
 from app.pipeline.media.storage import LocalMediaStore
 from app.pipeline.media.tools import FfmpegMediaTools
@@ -77,6 +83,8 @@ from app.pipeline.steps.fetch import MediaFetcher
 from app.pipeline.steps.transcribe import SpeechToText
 from app.pipeline.vocabulary.normalize import Normalizer, VocabularyRules
 from app.types.registry import CONTENT_TYPES
+
+logger = logging.getLogger(__name__)
 
 # Where the worker keeps what its jobs share, in arq's context.
 _RESOURCES: Final = "indexing_resources"
@@ -154,10 +162,15 @@ async def index_saved_item(ctx: JobContext, *, user_id: str, saved_item_id: str)
     """
     resources: WorkerResources = ctx[_RESOURCES]
     job_try: int = ctx[_JOB_TRY]
-    try:
-        outcome = await resources.indexer.index(uuid.UUID(user_id), uuid.UUID(saved_item_id))
-    except RetryLaterError as error:
-        raise Retry(defer=resources.retry_delay_seconds * job_try) from error
+    with log_context(saved_item_id=saved_item_id, job_try=job_try):
+        logger.info(
+            "indexing_job_started",
+            extra={"saved_item_id": saved_item_id, "job_try": job_try, **queue_waits(ctx)},
+        )
+        try:
+            outcome = await resources.indexer.index(uuid.UUID(user_id), uuid.UUID(saved_item_id))
+        except RetryLaterError as error:
+            raise Retry(defer=resources.retry_delay_seconds * job_try) from error
     return outcome.value
 
 
@@ -180,7 +193,7 @@ async def start_worker(ctx: JobContext) -> None:
     # Media links carry their own signature; nothing else is sent with them.
     media_http = httpx.AsyncClient()
     messenger_http = httpx.AsyncClient()
-    models = build_model_clients(model_settings, model_http)
+    models = timed_model_clients(build_model_clients(model_settings, model_http))
     store = LocalMediaStore(Path(pipeline_settings.media_storage_dir))
     tools = FfmpegMediaTools(
         ffmpeg_path=pipeline_settings.ffmpeg_path,
@@ -195,6 +208,7 @@ async def start_worker(ctx: JobContext) -> None:
         max_value_length=pipeline_settings.vocab_max_value_length,
         phone_min_digits=pipeline_settings.vocab_phone_min_digits,
         match_candidates=pipeline_settings.vocab_match_candidates,
+        normalize_concurrency=pipeline_settings.vocab_normalize_concurrency,
     )
     # Instagram is the only platform with a messenger so far (ARCHITECTURE §3.1).
     messenger = InstagramMessenger(messenger_http, get_messenger_settings())

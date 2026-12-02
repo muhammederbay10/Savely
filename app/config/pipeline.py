@@ -68,6 +68,11 @@ class PipelineSettings(BaseSettings):
             vocabulary (`VOCAB_PHONE_MIN_DIGITS`).
         vocab_match_candidates: How many of the nearest existing values of the
             same field the decision model chooses from (`VOCAB_MATCH_CANDIDATES`).
+        vocab_normalize_concurrency: How many open values of one item are
+            normalized at the same time (`VOCAB_NORMALIZE_CONCURRENCY`): their
+            exact hits, privacy gates and match-or-new decisions. Each holds
+            one database connection only while it reads or writes, never
+            during a model call.
         indexing_concurrency: How many items one worker indexes at the same
             time (`INDEXING_CONCURRENCY`). A bulk import's jobs fan out over this
             many slots per worker; more workers add more.
@@ -140,6 +145,7 @@ class PipelineSettings(BaseSettings):
     vocab_max_value_length: int = Field(gt=0)
     vocab_phone_min_digits: int = Field(ge=1)
     vocab_match_candidates: int = Field(ge=1)
+    vocab_normalize_concurrency: int = Field(ge=1)
 
     indexing_concurrency: int = Field(ge=1)
     indexing_max_tries: int = Field(ge=1)

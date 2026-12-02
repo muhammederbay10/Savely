@@ -86,6 +86,15 @@ with one more filter. Keeping it between messages is short-term memory
 
 **Profile.** The user's home area, when known, is shown to the model, so
 "near home" needs no question; `set_profile` keeps it when the user tells it.
+
+**Timing** (SAV-40). Each model call of a turn logs `agent_step_timed`: the
+step's number, its kind (`tool_step` or `answer_step`), the outcome
+(`tool_calls`, `reply`, or `error` with the error's class name, such as
+`SchemaOutputError` for a cut-off answer) and `duration_ms`. Each tool call,
+and the toolbox's own `begin_turn` and `result_cards`, logs `agent_tool_timed`
+with the tool's name, or `unknown_tool` for a name that is no tool's. A tool
+that returned an error to the model ends `error`. Never the arguments, the
+results or the reply.
 """
 
 import json
@@ -113,8 +122,10 @@ from app.agent.tools import (
     Toolbox,
     ToolContext,
     UserTools,
+    loggable_tool_name,
 )
 from app.config.agent import AgentSettings
+from app.logging_config import OUTCOME_ERROR, log_context, timed
 from app.models.base import (
     Answer,
     Classifier,
@@ -141,6 +152,15 @@ _STATES_TIME_LIMIT = "states_time_limit"
 _MISSING_DELETION = "missing"
 # The finish reason of a reply that hit the output limit.
 _CUT_OFF_FINISH_REASON = "length"
+# Timing records (`docs/development.md`, "Timing").
+STEP_TIMED_EVENT = "agent_step_timed"
+TOOL_TIMED_EVENT = "agent_tool_timed"
+_TOOL_STEP = "tool_step"
+_ANSWER_STEP = "answer_step"
+_TOOL_CALLS_OUTCOME = "tool_calls"
+_REPLY_OUTCOME = "reply"
+_BEGIN_TURN = "begin_turn"
+_RESULT_CARDS = "result_cards"
 
 
 class AgentError(Exception):
@@ -494,7 +514,8 @@ class ResponseAgent:
                 message_number=turn.message_number,
             )
         )
-        await tools.begin_turn()
+        with timed(logger, TOOL_TIMED_EVENT, tool=_BEGIN_TURN):
+            await tools.begin_turn()
         state = _Turn(
             tools=tools,
             allowed_item_ids=set(turn.working_set),
@@ -513,8 +534,10 @@ class ResponseAgent:
                 messages.append(Message(role="system", content=self._prompts.answer_now))
                 answering = True
             try:
-                result = await self._generator.generate(
-                    self._request(messages, definitions, answering=answering)
+                result = await self._generate(
+                    self._request(messages, definitions, answering=answering),
+                    step=step,
+                    kind=_ANSWER_STEP if answering else _TOOL_STEP,
                 )
             except OutputTruncatedError as error:
                 # Any step: the reasoning used the whole limit. Asked again as it was.
@@ -576,6 +599,16 @@ class ResponseAgent:
             cut_offs=state.usage.cut_offs,
             rejections=[reason.value for reason in state.rejections],
         )
+
+    async def _generate(
+        self, request: GenerationRequest, *, step: int, kind: str
+    ) -> GenerationResult:
+        """Ask the text model, and log how long it took and whether it called tools."""
+        with timed(logger, STEP_TIMED_EVENT, step=step, kind=kind) as timer:
+            result = await self._generator.generate(request)
+            timer.outcome = _TOOL_CALLS_OUTCOME if result.tool_calls else _REPLY_OUTCOME
+            timer.fields["tool_calls"] = len(result.tool_calls)
+        return result
 
     def _request(
         self,
@@ -656,7 +689,13 @@ class ResponseAgent:
         """Run the reply's tool calls in order; stop at once if one deleted the user."""
         messages = [Message(role="assistant", content=result.text, tool_calls=result.tool_calls)]
         for tool_call in result.tool_calls:
-            outcome = await state.tools.call(tool_call)
+            tool = loggable_tool_name(tool_call.name)
+            with log_context(tool=tool), timed(logger, TOOL_TIMED_EVENT, tool=tool) as timer:
+                outcome = await state.tools.call(tool_call)
+                timer.fields["offered_items"] = len(outcome.offered_item_ids)
+                if outcome.is_error:
+                    # The error's text goes to the model only; it may quote the user.
+                    timer.outcome = OUTCOME_ERROR
             if outcome.completion is not None:
                 return messages, outcome.completion
             state.allowed_item_ids.update(outcome.offered_item_ids)
@@ -769,7 +808,8 @@ class ResponseAgent:
     async def _finish(self, final: _FinalAnswer, state: _Turn) -> AgentAnswer:
         if state.asks_deletion_confirmation and final.deletion is not None:
             return self._deletion_question(final.language, final.deletion.wording())
-        cards = await state.tools.result_cards(final.item_ids)
+        with timed(logger, TOOL_TIMED_EVENT, tool=_RESULT_CARDS):
+            cards = await state.tools.result_cards(final.item_ids)
         cap = self._settings.agent_max_results_per_answer
         shown: tuple[ResultCard, ...] = cards[:cap]
         searches = (tuple(state.searches) or state.previous_searches) if cards else ()

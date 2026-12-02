@@ -30,6 +30,7 @@ from tests.pipeline.support import (
     ESCALATION_MODEL,
     FALLBACK_STT_MODEL,
     IMAGE_BYTES,
+    SAVE_NOTE,
     MediaServer,
     RecordingMessenger,
     capture_event,
@@ -74,7 +75,8 @@ async def test_a_place_reel_is_fetched_transcribed_extracted_and_normalized(
         transcripts=[transcript("Bebek'teki Kronotrop'a gittik")],
         extractions=[
             structured_reply(
-                place_extraction(("Kronotrop", "Specialty Coffee"), category="Café", tags=["View"])
+                place_extraction(("Kronotrop", "Specialty Coffee"), category="Café", tags=["View"]),
+                save_note="Saved: Kronotrop, a coffee place in Bebek",
             )
         ],
     )
@@ -105,8 +107,10 @@ async def test_a_place_reel_is_fetched_transcribed_extracted_and_normalized(
     assert item.embedding is not None
     assert set(await runs_of(pipeline, item_id)) == {step.value for step in Step}
     assert await vocabulary_values(pipeline, "cuisine") == {"specialty coffee": 1}
-    # The collection the user named for the post is part of its one confirmation.
-    assert pipeline.messenger.sent == [(f"1000000000000141-{user_id}", "Saved as café · in Food")]
+    # The collection the user named for the post is part of its one note.
+    assert pipeline.messenger.sent == [
+        (f"1000000000000141-{user_id}", "Saved: Kronotrop, a coffee place in Bebek · 📁 Food")
+    ]
 
 
 async def test_a_movie_list_post_keeps_every_movie_and_skips_speech_to_text(
@@ -176,7 +180,9 @@ async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_mod
     # Text model, escalation, and three decisions: the type, and the privacy gate
     # of the new category and tag. The fake embedder reports no charge.
     assert indexed.cost_usd == pytest.approx(0.0002 + 0.004 + 3 * 0.0001)
-    assert indexed.unpriced_model_calls == 3
+    # The fake embedder's unpriced calls: one for normalization's new category and
+    # tag together, one for the item.
+    assert indexed.unpriced_model_calls == 2
     assert indexed.type == "place"
 
 
@@ -245,7 +251,7 @@ async def test_a_post_with_no_built_in_type_keeps_its_open_category_and_is_confi
     assert item.category == "car review"
     assert item.tags == ["sports car"]
     assert item.fields == {}
-    assert pipeline.messenger.sent[0][1] == "Saved as car review"
+    assert pipeline.messenger.sent[0][1] == SAVE_NOTE
     assert await vocabulary_values(pipeline, "category") == {"car review": 1}
 
 
@@ -357,7 +363,7 @@ async def test_the_confirmation_is_marked_started_before_it_is_sent(pipeline: Pi
     await pipeline.indexer().index(user_id, item_id)
 
     assert messenger.marked_when_sent == [True]
-    assert [text for _, text in messenger.sent] == ["Saved as car review"]
+    assert [text for _, text in messenger.sent] == [SAVE_NOTE]
     assert (await runs_of(pipeline, item_id))["confirm"].output["collection_included"] is False
 
 
@@ -374,7 +380,10 @@ async def test_a_user_without_a_known_language_is_confirmed_in_english(
 
     await pipeline.indexer().index(user_id, item_id)
 
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved as car review"]
+    extraction_input = pipeline.text_model.requests[0].messages[1].content
+    assert isinstance(extraction_input, list)
+    assert str(extraction_input[0]).startswith("note_language=en\n")
+    assert [text for _, text in pipeline.messenger.sent] == [SAVE_NOTE]
     runs = await runs_of(pipeline, item_id)
     assert runs["confirm"].status == "done"
     assert runs["confirm"].output == {
@@ -383,6 +392,7 @@ async def test_a_user_without_a_known_language_is_confirmed_in_english(
         "language": "en",
         "language_choice": "fallback_no_language",
         "quote": "quoted",
+        "note_problem": None,
         "collection_included": False,
     }
 
@@ -577,4 +587,4 @@ async def test_a_named_item_that_recovers_after_a_retry_gets_only_its_save_confi
     assert pipeline.messenger.sent == []
     await pipeline.indexer().index(user_id, item_id)
 
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved as car review · in Food"]
+    assert [text for _, text in pipeline.messenger.sent] == [f"{SAVE_NOTE} · 📁 Food"]

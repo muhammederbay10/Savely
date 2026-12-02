@@ -12,6 +12,7 @@ from app.db.models import PlatformAccount, SavedItem, User
 from app.models.base import GenerationResult, Transcript
 from app.models.clients.transcriber import FallbackTranscriber
 from app.models.errors import ModelError
+from app.models.factory import ModelClients, timed_model_clients
 from app.models.fakes import FakeEmbedder, FakeGenerator, FakeTranscriber
 from app.pipeline.indexer import ItemIndexer, PipelineSteps
 from app.pipeline.media.storage import LocalMediaStore
@@ -52,6 +53,7 @@ RULES = VocabularyRules(
     max_value_length=40,
     phone_min_digits=7,
     match_candidates=3,
+    normalize_concurrency=4,
 )
 
 
@@ -148,9 +150,22 @@ class Pipeline:
         failure_recording_seconds: float = FAILURE_RECORDING_SECONDS,
         max_tries: int = MAX_TRIES,
         notice_timeout_seconds: float | None = None,
+        timed_models: bool = False,
     ) -> ItemIndexer:
-        """Build the indexer; tests may swap in failing sessions or payloads."""
+        """Build the indexer; tests may swap in failing sessions or payloads.
+
+        `timed_models` puts the fakes behind the timing wrappers, as the worker does.
+        """
         store = self.store
+        models = ModelClients(
+            classifier=self.classifier,
+            transcriber=FallbackTranscriber(primary=self.primary_stt, fallback=self.fallback_stt),
+            text_generator=self.text_model,
+            escalation_generator=self.escalation_model,
+            embedder=self.embedder,
+        )
+        if timed_models:
+            models = timed_model_clients(models)
         steps = PipelineSteps(
             fetcher=MediaFetcher(
                 self.media_server.client(),
@@ -161,25 +176,22 @@ class Pipeline:
                 stored_height_pixels=360,
             ),
             classifier=PostClassifier(
-                self.classifier, CONTENT_TYPES, TEST_PROMPTS, is_list_min_probability=0.5
+                models.classifier, CONTENT_TYPES, TEST_PROMPTS, is_list_min_probability=0.5
             ),
-            speech=SpeechToText(
-                FallbackTranscriber(primary=self.primary_stt, fallback=self.fallback_stt),
-                self.tools,
-                store,
-                min_speech_characters=4,
-            ),
+            speech=SpeechToText(models.transcriber, self.tools, store, min_speech_characters=4),
             extractor=Extractor(
-                self.text_model,
-                self.escalation_model,
+                models.text_generator,
+                models.escalation_generator,
                 CONTENT_TYPES,
                 TEST_PROMPTS,
                 store,
                 temperature=0.0,
                 max_output_tokens=800,
             ),
-            normalizer=self.normalizer(),
-            embedder=ItemEmbedder(self.embedder),
+            normalizer=Normalizer(
+                self.sessions, models.classifier, models.embedder, TEST_PROMPTS, RULES
+            ),
+            embedder=ItemEmbedder(models.embedder),
             confirmer=SaveConfirmer(self.messenger),
             store=store,
         )

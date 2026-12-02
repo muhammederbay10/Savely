@@ -1,28 +1,36 @@
-"""The fixed wording of the bot's save-flow DMs, in the user's language.
+"""The bot's save-flow DMs: the save note's layout and the fixed wording.
 
-Four messages have fixed wording: the save confirmation, the collection
-confirmation, the "which one?" question and import progress
-(`docs/ARCHITECTURE.md` §3.1 and §3.3, decision record 0018). They are sent
-around a save, not as the answer to a question. Everything the bot says in a
-chat answer, the "delete my data" question and its "done" message included, is
-written by the response agent in the user's language (decision record 0020).
-The one fixed line outside the save flow's wording is the English error message
+**The save note** says what was saved, for example "Saved: White Pizza, a
+pizza place in Maslak". The text model writes it in the user's language with
+the extraction, from the post's own facts (`app.pipeline.steps.extract`,
+decision record 0021), so it has no fixed wording here. This module only adds
+the collection the user named, as values and the bot's layout, with no words
+(`save_note`), and holds the short English note sent when the model wrote none
+(`FALLBACK_SAVE_NOTE`).
+
+**Fixed wording.** Three messages still have it: the collection confirmation,
+the "which one?" question and import progress (`docs/ARCHITECTURE.md` §3.1
+and §3.3, decision record 0018). They are sent around a save, not as the
+answer to a question. Everything the bot says in a chat answer, the "delete my
+data" question and its "done" message included, is written by the response
+agent in the user's language (decision record 0020). The one fixed line
+outside the save flow's wording is the English error message
 (`EMERGENCY_ERROR_TEXT`), sent by the chat worker, and in place of a failed-save
-notice, when the model itself failed.
+notice, when the model itself failed (SAV-46).
 
-**Caller contract.** Every template takes a `ReplyWording`: the bot's own words
-in the user's language. Get it with `reply_wording(language, localized)`:
+**Caller contract.** Every fixed-wording template takes a `ReplyWording`: the
+bot's own words in the user's language. Get it with
+`reply_wording(language, localized)`:
 
 - `localized`, when given, is used as it is. This is how any language is
-  served: the caller (the response agent, which already writes replies in the
-  user's language) supplies wording for a language with no built-in wording.
+  served: the caller supplies wording for a language with no built-in wording.
 - Otherwise built-in wording is used when it exists (English and Turkish).
 - Otherwise `ReplyWordingUnavailableError` is raised. A user is never silently
   answered in another language (decision record 0005); the caller decides.
 
-Every value the caller passes, such as a name, an open category, a genre, an
-area, a platform, an option label or a count label, is shown exactly as given,
-never translated or mapped to a fixed list (decision record 0005).
+Every value the caller passes, such as a collection, an option label or a
+count label, is shown exactly as given, never translated or mapped to a fixed
+list (decision record 0005).
 """
 
 import string
@@ -40,19 +48,23 @@ EMERGENCY_ERROR_TEXT: Final = (
 )
 
 
-# Joins the parts of one line ("Kronotrop, Beşiktaş · open now"). The middle dot
-# is the bot's own layout, used in every language.
+# Joins the parts of one line ("Saved: Kronotrop, a café in Bebek · 📁 Food").
+# The middle dot is the bot's own layout, used in every language.
 SEPARATOR: Final = " · "
+# Marks the collection the user named in a save note. A symbol, not a word, so the
+# note needs no wording in any language and never reads like an Instagram collection
+# label the bot can't know (decision records 0003 and 0021).
+COLLECTION_MARK: Final = "📁"
+# The language of save-flow messages while the user's own is unknown (owner, SAV-14).
+FALLBACK_LANGUAGE: Final = "en"
+# The save note when the model wrote none, or one that can't be sent (owner, SAV-45).
+FALLBACK_SAVE_NOTE: Final = "Saved"
 _LANGUAGE_SUBTAG_SEPARATORS: Final = ("-", "_")
 
 # The placeholders each wording field must contain, exactly. Fields not listed
 # take none.
 _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
-    "saved_named": frozenset({"item"}),
-    "saved_as": frozenset({"category"}),
-    "in_collection": frozenset({"collection"}),
     "saved_to": frozenset({"collection"}),
-    "streaming_on": frozenset({"platforms"}),
     "import_progress": frozenset({"done", "total"}),
     "import_progress_with_counts": frozenset({"done", "total", "counts"}),
 }
@@ -79,24 +91,17 @@ class ReplyWordingUnavailableError(LookupError):
 
 @dataclass(frozen=True)
 class ReplyWording:
-    """The bot's own words for the fixed messages, in one language.
+    """The bot's own words for the fixed save-flow messages, in one language.
 
     Placeholders in braces are filled in by the templates and must appear
-    exactly as listed, as bare names such as `{item}`: no format spec
-    (`{item:.0}`), conversion (`{item!r}`), index or attribute, so a caller's
+    exactly as listed, as bare names such as `{collection}`: no format spec
+    (`{collection:.0}`), conversion (`{collection!r}`), index or attribute, so a caller's
     value is always shown whole. No other braces are allowed. Wording that
     breaks this is refused when it is built, not when a message is rendered.
 
     Attributes:
-        saved_named: Confirmation for an item with a name; `{item}`, e.g.
-            "Saved: {item}".
-        saved_as: Confirmation for an item without one; `{category}`, e.g.
-            "Saved as {category}".
-        in_collection: The collection, added to the save confirmation;
-            `{collection}`, e.g. "in {collection}".
         saved_to: The collection confirmation, sent on its own when the save
-            confirmation went out without it; `{collection}`, e.g. "Saved to {collection}".
-        streaming_on: Where it streams; `{platforms}`, e.g. "on {platforms}".
+            note went out without it; `{collection}`, e.g. "Saved to {collection}".
         which_one: The "which one?" question, e.g. "Which one did you save?".
         none_of_these: The button for "none of the options".
         import_progress: Progress with nothing found yet; `{done}` and `{total}`.
@@ -105,11 +110,7 @@ class ReplyWording:
         list_separator: Joins values in a list, e.g. ", " or "、".
     """
 
-    saved_named: str
-    saved_as: str
-    in_collection: str
     saved_to: str
-    streaming_on: str
     which_one: str
     none_of_these: str
     import_progress: str
@@ -146,8 +147,8 @@ def _placeholders(field_name: str, text: str) -> frozenset[str]:
     for _, name, format_spec, conversion in parsed:
         if name is None:
             continue
-        # A format spec or conversion can crash rendering ("{item:{x}}", "{item!z}")
-        # or change the caller's value ("{item:.0}" shows nothing of it).
+        # A format spec or conversion can crash rendering ("{collection:{x}}", "{collection!z}")
+        # or change the caller's value ("{collection:.0}" shows nothing of it).
         if format_spec or conversion is not None:
             raise ValueError(
                 f"{field_name} may only use bare placeholders such as {{{name}}}, "
@@ -159,11 +160,7 @@ def _placeholders(field_name: str, text: str) -> frozenset[str]:
 
 _BUILT_IN_WORDINGS: Final[dict[str, ReplyWording]] = {
     "en": ReplyWording(
-        saved_named="Saved: {item}",
-        saved_as="Saved as {category}",
-        in_collection="in {collection}",
         saved_to="Saved to {collection}",
-        streaming_on="on {platforms}",
         which_one="Which one did you save?",
         none_of_these="None of these",
         import_progress="Imported {done}/{total}…",
@@ -171,11 +168,7 @@ _BUILT_IN_WORDINGS: Final[dict[str, ReplyWording]] = {
         list_separator=", ",
     ),
     "tr": ReplyWording(
-        saved_named="Kaydedildi: {item}",
-        saved_as="{category} olarak kaydedildi",
-        in_collection="{collection} koleksiyonunda",
         saved_to="{collection} koleksiyonuna kaydedildi",
-        streaming_on="{platforms} platformunda",
         which_one="Hangisini kaydettin?",
         none_of_these="Hiçbiri",
         import_progress="{done}/{total} içe aktarıldı…",
@@ -234,31 +227,6 @@ def _primary_subtag(language: str) -> str:
 
 
 @dataclass(frozen=True)
-class SavedItemSummary:
-    """What the save confirmation says about one saved item.
-
-    Attributes:
-        category: The item's open category, e.g. "car review". Shown when the
-            item has no name.
-        name: The real thing behind the item, e.g. "Inception", when one was
-            resolved.
-        year: The release year, for movies and series.
-        details: Further values to show as given, e.g. ("Sci-fi",) or ("BMW M3",).
-        streaming_platforms: Where the item can be streamed, e.g. ("Netflix",).
-        emoji: An emoji for the item's kind, e.g. "🎬".
-        collection: The collection the user named for it, e.g. "Food", shown as given.
-    """
-
-    category: str
-    name: str | None = None
-    year: int | None = None
-    details: tuple[str, ...] = ()
-    streaming_platforms: tuple[str, ...] = ()
-    emoji: str | None = None
-    collection: str | None = None
-
-
-@dataclass(frozen=True)
 class ChoiceOption:
     """One answer to a "which one?" question.
 
@@ -285,33 +253,25 @@ class ImportCount:
     count: int
 
 
-def save_confirmation(summary: SavedItemSummary, wording: ReplyWording) -> OutgoingMessage:
-    """Build the DM that confirms a save and says how it was saved.
+def save_note(note: str, collection: str | None) -> OutgoingMessage:
+    """Build the save note's DM: the note, then the collection the user named, if any.
 
     Args:
-        summary: What to say about the item.
-        wording: The bot's words in the user's language, from `reply_wording`.
+        note: What was saved, in the user's language, e.g. "Saved: White Pizza,
+            a pizza place in Maslak". Shown as given.
+        collection: The collection the user named for the item, e.g. "Food",
+            shown as given; `None` when they named none, and then the message
+            says nothing about collections.
 
     Returns:
-        E.g. "Saved: Inception (2010) · Sci-fi · on Netflix 🎬", or
-        "Saved as 🚗 car review · BMW M3 · in Cars" for an item without a name
-        that the user filed in a collection.
+        E.g. "Saved: White Pizza, a pizza place in Maslak · 📁 Food".
+
+    Raises:
+        ValueError: If the text is longer than one DM.
     """
-    if summary.name is not None:
-        item = summary.name if summary.year is None else f"{summary.name} ({summary.year})"
-        parts = [wording.saved_named.format(item=item), *summary.details]
-    else:
-        category = _with_emoji_before(summary.emoji, summary.category)
-        parts = [wording.saved_as.format(category=category), *summary.details]
-    if summary.streaming_platforms:
-        platforms = wording.list_separator.join(summary.streaming_platforms)
-        parts.append(wording.streaming_on.format(platforms=platforms))
-    if summary.collection is not None:
-        parts.append(wording.in_collection.format(collection=summary.collection))
-    text = SEPARATOR.join(parts)
-    if summary.name is not None and summary.emoji is not None:
-        text = f"{text} {summary.emoji}"
-    return OutgoingMessage(text=text)
+    if collection is None:
+        return OutgoingMessage(text=note)
+    return OutgoingMessage(text=f"{note}{SEPARATOR}{COLLECTION_MARK} {collection}")
 
 
 def collection_confirmation(collection: str, wording: ReplyWording) -> OutgoingMessage:
@@ -386,7 +346,3 @@ def import_progress(
         done=done, total=total, counts=wording.list_separator.join(found)
     )
     return OutgoingMessage(text=text)
-
-
-def _with_emoji_before(emoji: str | None, text: str) -> str:
-    return text if emoji is None else f"{emoji} {text}"
