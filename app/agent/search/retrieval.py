@@ -325,10 +325,9 @@ class HybridRetriever:
         if run.area is not None:
             run.in_area = frozenset()
         normalized, embedding = await asyncio.gather(
-            self._normalizer.normalize(session, scope, plan.wordings),
+            self._normalize(session, scope, plan, run),
             self._embed_text(plan.query.text, run),
         )
-        run.normalized = normalized
         conditions = _conditions(plan, normalized, country)
         limit = min(
             plan.query.limit or self._settings.search_max_results, self._settings.search_max_results
@@ -341,7 +340,6 @@ class HybridRetriever:
         run.hits = [_hit(row, run.level) for row in found or []]
         in_area = conditions.in_area()
         if in_area is not None:
-            run.area = _area_of(plan, normalized)
             run.in_area = frozenset(hit.item_id for hit in run.hits)
         if len(run.hits) < self._settings.search_min_results:
             run.fall_back(FallbackLevel.RELAXED, FallbackReason.FEW_RESULTS, found=len(run.hits))
@@ -351,6 +349,21 @@ class HybridRetriever:
         run.availability_gaps = await self._availability_gaps(
             session, plan, conditions, country, run
         )
+
+    async def _normalize(
+        self, session: AsyncSession, scope: ValueScope, plan: SearchPlan, run: _Run
+    ) -> dict[str, NormalizedWording]:
+        """Normalize the query's wordings, and name its area by its value as soon as known.
+
+        The area is updated here, not after the queries, so a search that runs out
+        of time after normalizing ("kadikoy" → "Kadıköy") names the area a retry
+        of "Kadıköy" asks for too.
+        """
+        normalized = await self._normalizer.normalize(session, scope, plan.wordings)
+        run.normalized = normalized
+        if run.area is not None:
+            run.area = _area_of(plan, normalized)
+        return normalized
 
     async def _embed_text(self, text: str | None, run: _Run) -> tuple[float, ...] | None:
         if text is None or not text.strip():
