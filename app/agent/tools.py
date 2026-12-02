@@ -125,6 +125,22 @@ SET_STATUS_TOOL: Final = "set_status"
 REQUEST_DATA_DELETION_TOOL: Final = "request_data_deletion"
 CONFIRM_DATA_DELETION_TOOL: Final = "confirm_data_deletion"
 SET_PROFILE_TOOL: Final = "set_profile"
+# Logged instead of a tool name the model made up: its own text may hold private words.
+UNKNOWN_TOOL: Final = "unknown_tool"
+# Returned tool errors are under this key of `ToolOutcome.content`.
+ERROR_KEY: Final = "error"
+_TOOL_NAMES: Final = frozenset(
+    {
+        SEARCH_ITEMS_TOOL,
+        NEAR_TOOL,
+        GET_ITEM_TOOL,
+        UPDATE_ITEM_TOOL,
+        SET_STATUS_TOOL,
+        REQUEST_DATA_DELETION_TOOL,
+        CONFIRM_DATA_DELETION_TOOL,
+        SET_PROFILE_TOOL,
+    }
+)
 
 _NOT_FOUND: Final = "The user has no saved item with that id."
 _ASK_USER_FOR: Final = "ask_user_for"
@@ -263,6 +279,11 @@ class ToolOutcome:
     asks_deletion_confirmation: bool = False
     completion: DeletionCompletion | None = None
     search: SearchUsed | None = None
+
+    @property
+    def is_error(self) -> bool:
+        """Return whether the call failed and told the model why, in `content`."""
+        return ERROR_KEY in self.content
 
     def as_json(self) -> str:
         """Return the content as the JSON text the model reads."""
@@ -621,7 +642,7 @@ class UserTools:
             sqlalchemy.exc.SQLAlchemyError: If the database failed.
         """
         # The tool's name only: a call may be the one that deletes the user.
-        logger.info("agent_tool_called", extra={"tool": tool_call.name})
+        logger.info("agent_tool_called", extra={"tool": loggable_tool_name(tool_call.name)})
         handlers: dict[str, Callable[[Mapping[str, object]], Awaitable[ToolOutcome]]] = {
             SEARCH_ITEMS_TOOL: lambda arguments: self._search_items(
                 SearchItemsArguments.model_validate(arguments)
@@ -719,7 +740,7 @@ class UserTools:
             async with self._sessions() as session:
                 result = await self._retriever.search(session, query)
         except CountryRequiredError as error:
-            return ToolOutcome(content={"error": str(error), _ASK_USER_FOR: _COUNTRY})
+            return ToolOutcome(content={ERROR_KEY: str(error), _ASK_USER_FOR: _COUNTRY})
         except SearchQueryError as error:
             return _error(str(error))
         item_ids = tuple(hit.item_id for hit in result.hits)
@@ -939,8 +960,20 @@ async def _platform_recipients(
     )
 
 
+def loggable_tool_name(name: str) -> str:
+    """Return a tool call's name as logs may show it.
+
+    Args:
+        name: The name the model wrote.
+
+    Returns:
+        The name of one of the tools, or `UNKNOWN_TOOL` for any other name.
+    """
+    return name if name in _TOOL_NAMES else UNKNOWN_TOOL
+
+
 def _error(message: str) -> ToolOutcome:
-    return ToolOutcome(content={"error": message})
+    return ToolOutcome(content={ERROR_KEY: message})
 
 
 def _json_arguments(arguments: BaseModel) -> dict[str, object]:

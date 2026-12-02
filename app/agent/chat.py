@@ -73,12 +73,22 @@ delivery (a `delivered` mark, or the rows next to a `sending` mark) and only
 stores it, without running the agent or sending again. With no such record it
 can't tell whether the answer arrived and stores nothing; the last try gives
 up and logs it.
+
+**Timing** (SAV-40). Each try logs `chat_run_timed` with its outcome (a
+`ChatOutcome`, or `retry`), and each part of it `chat_phase_timed`: `prepare`
+(steps 1 to 3, with the route's decision), `agent` (step 4), `send` (step 5,
+or the collection confirmation, the "done" message or the error message, named
+in `kind`) and `store` (step 6). A send that delivered every message also logs
+`since_received_ms`, from when the user sent the text, as the platform dated
+it; one stopped by the closed reply window ends `incomplete` without it. Records hold names,
+outcomes and durations, never a message or an id.
 """
 
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -96,10 +106,11 @@ from app.agent.agent import (
     ResponseAgent,
 )
 from app.agent.deletion_requests import PendingDeletion
-from app.agent.replies.answers import AnswerMessages, AnswerSender
+from app.agent.replies.answers import AnswerMessages, AnswerSender, DeliveryReport
 from app.agent.replies.deletion import confirms_deletion
 from app.agent.replies.messenger import MessengerError
 from app.agent.replies.templates import (
+    FALLBACK_LANGUAGE,
     ReplyWording,
     ReplyWordingUnavailableError,
     collection_confirmation,
@@ -109,6 +120,7 @@ from app.agent.send import deletion_request
 from app.agent.tools import Toolbox
 from app.ingestion.session_state import RedisIngestionState, TextReceipt, TextRoute
 from app.ingestion.text_routing import TextRouter
+from app.logging_config import Timer, log_context, milliseconds_since, timed
 from app.memory.conversation import ChatProfile, ConversationStore
 from app.memory.session import (
     Exchange,
@@ -125,7 +137,6 @@ from app.models.errors import (
     ModelRateLimitError,
     ModelUnavailableError,
 )
-from app.pipeline.steps.confirm import FALLBACK_LANGUAGE
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +158,11 @@ STORE_ERRORS: Final = (RedisError, SQLAlchemyError)
 EMERGENCY_ERROR_TEXT: Final = (
     "Sorry, something went wrong on my side. Please try again in a few minutes."
 )
+# Timing records (`docs/development.md`, "Timing").
+RUN_TIMED_EVENT: Final = "chat_run_timed"
+PHASE_TIMED_EVENT: Final = "chat_phase_timed"
+OUTCOME_RETRY: Final = "retry"
+OUTCOME_INCOMPLETE: Final = "incomplete"
 
 
 class ChatOutcome(StrEnum):
@@ -349,10 +365,24 @@ class ChatResponder:
             RetryLaterError: If preparing the answer, or storing it once sent,
                 failed in a way that may pass, and this is not the last try.
         """
+        with timed(logger, RUN_TIMED_EVENT) as timer:
+            try:
+                outcome = await self._respond(user_id, receipt_id, last_try=last_try)
+            except RetryLaterError:
+                timer.outcome = OUTCOME_RETRY
+                raise
+            timer.outcome = outcome
+            return outcome
+
+    async def _respond(
+        self, user_id: uuid.UUID, receipt_id: uuid.UUID, *, last_try: bool
+    ) -> ChatOutcome:
         deadline = asyncio.get_running_loop().time() + self._run_deadline_seconds
         try:
             async with asyncio.timeout_at(deadline):
-                step = await self._prepare(user_id, receipt_id)
+                with _timed_phase("prepare") as timer:
+                    step = await self._prepare(user_id, receipt_id)
+                    timer.outcome = _prepared_outcome(step)
         except RETRYABLE_ERRORS as error:
             return await self._retry_or_fail(None, error, last_try=last_try)
         if isinstance(step, ChatOutcome):
@@ -364,7 +394,8 @@ class ChatResponder:
             return await self._store_sent(user_id, receipt_id, step, last_try=last_try)
         try:
             async with asyncio.timeout_at(deadline):
-                answer = await self._agent.answer(_turn(step))
+                with _timed_phase("agent"):
+                    answer = await self._agent.answer(_turn(step))
         except RETRYABLE_ERRORS as error:
             return await self._retry_or_fail(step, error, last_try=last_try)
         except FINAL_ERRORS as error:
@@ -440,7 +471,8 @@ class ChatResponder:
                 if started is None:
                     return ChatOutcome.ALREADY_SENT
                 try:
-                    await self._sender.send(
+                    await self._timed_send(
+                        "collection_confirmation",
                         labelled.profile.recipient_id,
                         AnswerMessages(
                             intro=confirmation.text,
@@ -478,9 +510,14 @@ class ChatResponder:
                 sent = await self._send(conversations, prepared, answer)
                 if isinstance(sent, ChatOutcome):
                     return sent
-                return await self._store(
-                    conversations, prepared.user_id, prepared.receipt_id, sent, last_try=last_try
-                )
+                with _timed_phase("store"):
+                    return await self._store(
+                        conversations,
+                        prepared.user_id,
+                        prepared.receipt_id,
+                        sent,
+                        last_try=last_try,
+                    )
         except RETRYABLE_ERRORS as error:
             # A later try answers, or finds the reply mark and sends nothing.
             return await self._retry_or_fail(prepared, error, last_try=last_try)
@@ -502,7 +539,8 @@ class ChatResponder:
             if order is None:
                 return ChatOutcome.ALREADY_SENT
             try:
-                report = await self._sender.send(
+                report = await self._timed_send(
+                    "answer",
                     prepared.profile.recipient_id,
                     answer.messages,
                     prepared.received.message.received_at,
@@ -515,7 +553,8 @@ class ChatResponder:
     async def _send_after_deletion(self, prepared: _Prepared, answer: AgentAnswer) -> ChatOutcome:
         """Send the "done" message; the user is gone, so nothing is held, marked or stored."""
         try:
-            await self._sender.send(
+            await self._timed_send(
+                "deletion_done",
                 prepared.profile.recipient_id,
                 answer.messages,
                 prepared.received.message.received_at,
@@ -524,6 +563,32 @@ class ChatResponder:
             logger.warning("chat_answer_send_failed", extra={"error": type(error).__name__})
             return ChatOutcome.SEND_FAILED
         return ChatOutcome.ANSWERED
+
+    async def _timed_send(
+        self,
+        kind: str,
+        recipient_id: str,
+        messages: AnswerMessages,
+        received_at: datetime,
+    ) -> DeliveryReport:
+        """Send messages, and time it as a `send` phase named `kind`.
+
+        Only a send that delivered every message logs `since_received_ms`, the
+        user's wait; one that stopped at the reply window ends `incomplete`.
+
+        Raises:
+            MessengerError: If sending failed.
+        """
+        with _timed_phase("send") as timer:
+            timer.fields["kind"] = kind
+            report = await self._sender.send(recipient_id, messages, received_at)
+            timer.fields["results"] = len(messages.results)
+            timer.fields["complete"] = report.complete
+            if report.complete:
+                timer.fields["since_received_ms"] = milliseconds_since(received_at)
+            else:
+                timer.outcome = OUTCOME_INCOMPLETE
+        return report
 
     def _exchange(
         self, prepared: _Prepared, answer: AgentAnswer, request: PendingDeletion | None
@@ -553,9 +618,10 @@ class ChatResponder:
         """Store an exchange an earlier try sent, one answer of the sender at a time."""
         try:
             async with self._conversations.one_answer_at_a_time(user_id) as conversations:
-                return await self._store(
-                    conversations, user_id, receipt_id, sent, last_try=last_try
-                )
+                with _timed_phase("store"):
+                    return await self._store(
+                        conversations, user_id, receipt_id, sent, last_try=last_try
+                    )
         except STORE_ERRORS as error:
             logger.warning("chat_exchange_store_failed", extra={"error": type(error).__name__})
             return _give_up_storing(last_try=last_try)
@@ -633,7 +699,8 @@ class ChatResponder:
             if await self._memory.start_reply(prepared.user_id, prepared.receipt_id, None) is None:
                 return ChatOutcome.ALREADY_SENT
             try:
-                await self._sender.send(
+                await self._timed_send(
+                    "error_message",
                     prepared.profile.recipient_id,
                     AnswerMessages(intro=EMERGENCY_ERROR_TEXT, results=()),
                     prepared.received.message.received_at,
@@ -641,6 +708,24 @@ class ChatResponder:
             except MessengerError as send_error:
                 logger.warning("chat_error_send_failed", extra={"error": type(send_error).__name__})
         return ChatOutcome.FAILED
+
+
+@contextmanager
+def _timed_phase(phase: str) -> Iterator[Timer]:
+    """Time one part of a try, and name it in the timing records logged inside."""
+    with log_context(phase=phase), timed(logger, PHASE_TIMED_EVENT, phase=phase) as timer:
+        yield timer
+
+
+def _prepared_outcome(step: _Prepared | _Labelled | _Sent | ChatOutcome) -> str:
+    """Name what preparing found, for the `prepare` phase's timing record."""
+    if isinstance(step, ChatOutcome):
+        return step
+    if isinstance(step, _Labelled):
+        return ChatOutcome.COLLECTION_HINT
+    if isinstance(step, _Sent):
+        return "store_only"
+    return "answer"
 
 
 def _give_up_storing(*, last_try: bool) -> ChatOutcome:

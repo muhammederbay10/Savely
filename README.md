@@ -64,7 +64,7 @@ It isn't a general chatbot either. It answers questions about your own saves. An
 
 Phase 1, the Instagram DM version, is in progress. Savely isn't open to the public yet: it runs in Meta's development mode, for test accounts only.
 
-Working today: Savely receives the reels and posts you save into a collaborative collection or share by DM, indexes each one (its type, its details, the speech in the video when there is a file, an open category and tags), and confirms by DM how it was saved. The search behind the chat is built. Next come looking up places and movies on Google Maps and TMDB, and the chat agent that answers your questions.
+Working today: Savely receives the reels and posts you save into a collaborative collection or share by DM, indexes each one (its type, its details, the speech in the video when there is a file, an open category and tags), and confirms by DM what was saved, in your language ("Saved: White Pizza, a pizza place in Maslak"). The search behind the chat is built. Next come looking up places and movies on Google Maps and TMDB, and the chat agent that answers your questions.
 
 ## Documentation
 

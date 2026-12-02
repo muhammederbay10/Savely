@@ -9,15 +9,24 @@ import pytest
 from app.models.base import Image, Message, Video
 from app.models.fakes import FakeGenerator
 from app.pipeline.media.storage import LocalMediaStore
-from app.pipeline.steps.extract import Escalation, ExtractionOutputError, Extractor, PostText
+from app.pipeline.steps.extract import (
+    SAVE_NOTE_FIELD,
+    Escalation,
+    ExtractionOutputError,
+    ExtractionResult,
+    Extractor,
+    PostText,
+)
 from app.pipeline.steps.fetch import MediaKind, StoredMedia, UnavailableReason
 from app.types.registry import CONTENT_TYPES
 from tests.pipeline.support import (
     ESCALATION_MODEL,
+    SAVE_NOTE,
     TEST_PROMPTS,
     movie_extraction,
     open_extraction,
     place_extraction,
+    reply_without_save_note,
     structured_reply,
     study_extraction,
 )
@@ -49,16 +58,23 @@ async def test_the_text_model_gets_the_post_and_the_types_schema(tmp_path: Path)
     text = FakeGenerator([structured_reply(place_extraction(("Kronotrop", "coffee")))])
     post = PostText(caption="Bebek'te kahve", collection="Food", transcript="çok iyi")
 
-    result = await extractor(tmp_path, text).extract("place", post, NO_MEDIA)
+    result = await extractor(tmp_path, text).extract("place", post, NO_MEDIA, note_language=None)
 
     request = text.requests[0]
     assert request.output_schema is not None
-    assert (
-        request.output_schema.schema == CONTENT_TYPES.extraction_schema("place").model_json_schema()
-    )
+    place_schema = CONTENT_TYPES.extraction_schema("place").model_json_schema()
+    assert request.output_schema.schema["properties"] == {
+        **place_schema["properties"],
+        SAVE_NOTE_FIELD: {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": TEST_PROMPTS.save_note_description,
+            "title": "Save Note",
+        },
+    }
+    assert request.output_schema.schema["required"] == [*place_schema["required"], SAVE_NOTE_FIELD]
     assert request.messages[0] == Message(role="system", content=TEST_PROMPTS.extraction_system)
     assert request.messages[1].content == [
-        "collection=Food\ncaption=Bebek'te kahve\ntranscript=çok iyi"
+        "note_language=en\ncollection=Food\ncaption=Bebek'te kahve\ntranscript=çok iyi"
     ]
     assert result.escalation is Escalation.NOT_NEEDED
     assert result.document["entities"] == [
@@ -71,18 +87,18 @@ async def test_a_list_post_returns_every_entity(tmp_path: Path) -> None:
     text = FakeGenerator([structured_reply(movie_extraction(*titles))])
     post = PostText(caption="3 films", collection=None, transcript=None)
 
-    result = await extractor(tmp_path, text).extract("movie", post, NO_MEDIA)
+    result = await extractor(tmp_path, text).extract("movie", post, NO_MEDIA, note_language=None)
 
     assert [entity["title"] for entity in result.document["entities"]] == list(titles)  # type: ignore[union-attr]
     assert text.requests[0].messages[1].content == [
-        "collection=(none)\ncaption=3 films\ntranscript=(none)"
+        "note_language=en\ncollection=(none)\ncaption=3 films\ntranscript=(none)"
     ]
 
 
 async def test_a_post_without_a_built_in_type_uses_the_shared_schema(tmp_path: Path) -> None:
     text = FakeGenerator([structured_reply(open_extraction())])
 
-    result = await extractor(tmp_path, text).extract(None, POST, NO_MEDIA)
+    result = await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language=None)
 
     assert result.document == open_extraction()
     assert result.escalation is Escalation.NOT_NEEDED
@@ -92,7 +108,7 @@ async def test_a_type_without_a_resolver_is_never_escalated(tmp_path: Path) -> N
     text = FakeGenerator([structured_reply(study_extraction())])
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
-    result = await extractor(tmp_path, text).extract("study", POST, media)
+    result = await extractor(tmp_path, text).extract("study", POST, media, note_language=None)
 
     assert result.escalation is Escalation.NOT_NEEDED
 
@@ -104,7 +120,9 @@ async def test_no_entity_escalates_to_the_video_model_with_the_video(tmp_path: P
     )
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
-    result = await extractor(tmp_path, text, escalation).extract("place", POST, media)
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language=None
+    )
 
     assert result.escalation is Escalation.FOUND
     assert result.escalation_model == ESCALATION_MODEL
@@ -122,7 +140,7 @@ async def test_an_image_post_escalates_with_the_image(tmp_path: Path) -> None:
     escalation = FakeGenerator([structured_reply(movie_extraction("Dune"), model=ESCALATION_MODEL)])
     media = await stored(tmp_path, MediaKind.IMAGE, "image.jpg")
 
-    await extractor(tmp_path, text, escalation).extract("movie", POST, media)
+    await extractor(tmp_path, text, escalation).extract("movie", POST, media, note_language=None)
 
     content = escalation.requests[0].messages[1].content
     assert isinstance(content, list) and isinstance(content[1], Image)
@@ -134,7 +152,9 @@ async def test_an_escalation_that_finds_nothing_keeps_the_text_extraction(tmp_pa
     escalation = FakeGenerator([structured_reply(place_extraction(category="bakery"))])
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
-    result = await extractor(tmp_path, text, escalation).extract("place", POST, media)
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language=None
+    )
 
     assert result.escalation is Escalation.NOT_FOUND
     assert result.document == text_document
@@ -143,7 +163,7 @@ async def test_an_escalation_that_finds_nothing_keeps_the_text_extraction(tmp_pa
 async def test_without_stored_media_there_is_nothing_to_escalate_with(tmp_path: Path) -> None:
     text = FakeGenerator([structured_reply(place_extraction())])
 
-    result = await extractor(tmp_path, text).extract("place", POST, NO_MEDIA)
+    result = await extractor(tmp_path, text).extract("place", POST, NO_MEDIA, note_language=None)
 
     assert result.escalation is Escalation.NO_MEDIA
 
@@ -162,7 +182,9 @@ async def test_a_venue_without_a_name_escalates_to_the_video_model(tmp_path: Pat
     )
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
-    result = await extractor(tmp_path, text, escalation).extract("place", POST, media)
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language=None
+    )
 
     assert result.escalation is Escalation.FOUND
     assert result.document["entities"][0]["name"] == "Sign Café"  # type: ignore[index]
@@ -180,7 +202,9 @@ async def test_an_unnamed_venue_the_video_model_saw_replaces_a_wrong_text_readin
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
     with caplog.at_level(logging.INFO, logger="app.pipeline.steps.extract"):
-        result = await extractor(tmp_path, text, escalation).extract("place", POST, media)
+        result = await extractor(tmp_path, text, escalation).extract(
+            "place", POST, media, note_language=None
+        )
 
     assert result.escalation is Escalation.NOT_FOUND
     assert result.document == seen
@@ -201,7 +225,9 @@ async def test_an_escalation_whose_venue_says_nothing_keeps_the_text_extraction(
     escalation = FakeGenerator([structured_reply(blank)])
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
-    result = await extractor(tmp_path, text, escalation).extract("place", POST, media)
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language=None
+    )
 
     assert result.escalation is Escalation.NOT_FOUND
     assert result.document == text_document
@@ -213,13 +239,15 @@ async def test_a_broken_escalation_reply_fails_the_step_as_before(tmp_path: Path
     media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
 
     with pytest.raises(ExtractionOutputError):
-        await extractor(tmp_path, text, escalation).extract("place", POST, media)
+        await extractor(tmp_path, text, escalation).extract(
+            "place", POST, media, note_language=None
+        )
 
 
 async def test_a_dm_reel_keeps_the_area_of_a_venue_it_does_not_name(tmp_path: Path) -> None:
     text = FakeGenerator([structured_reply(unnamed_place_extraction())])
 
-    result = await extractor(tmp_path, text).extract("place", POST, NO_MEDIA)
+    result = await extractor(tmp_path, text).extract("place", POST, NO_MEDIA, note_language=None)
 
     assert result.escalation is Escalation.NO_MEDIA
     assert result.document["entities"] == [  # type: ignore[comparison-overlap]
@@ -233,7 +261,112 @@ async def test_a_reply_that_breaks_the_schema_fails_without_quoting_it(tmp_path:
     text = FakeGenerator([structured_reply(broken)])
 
     with pytest.raises(ExtractionOutputError) as raised:
-        await extractor(tmp_path, text).extract(None, POST, NO_MEDIA)
+        await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language=None)
 
     assert secret not in str(raised.value)
     assert "category" in str(raised.value)
+
+
+async def test_the_save_note_is_asked_in_the_users_language_and_kept_apart_from_the_item(
+    tmp_path: Path,
+) -> None:
+    note = "تم الحفظ: وايت بيتزا، مطعم بيتزا في مسلك"
+    text = FakeGenerator(
+        [structured_reply(place_extraction(("White Pizza", "pizza")), save_note=note)]
+    )
+
+    result = await extractor(tmp_path, text).extract("place", POST, NO_MEDIA, note_language="ar")
+
+    content = text.requests[0].messages[1].content
+    assert isinstance(content, list) and content[0].startswith("note_language=ar\n")
+    assert (result.save_note, result.note_language) == (note, "ar")
+    assert result.document == place_extraction(("White Pizza", "pizza"))
+    assert SAVE_NOTE_FIELD not in result.document
+
+
+async def test_a_reply_without_a_save_note_keeps_its_extraction(tmp_path: Path) -> None:
+    text = FakeGenerator([structured_reply(open_extraction(), save_note=None)])
+
+    result = await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language="de")
+
+    assert result.save_note is None
+    assert result.document == open_extraction()
+
+
+async def test_the_escalation_that_found_the_entity_writes_the_note(tmp_path: Path) -> None:
+    text = FakeGenerator([structured_reply(place_extraction(), save_note="Saved: a café")])
+    escalation = FakeGenerator(
+        [
+            structured_reply(
+                place_extraction(("Sign Café", None)),
+                save_note="Saved: Sign Café, a café",
+                model=ESCALATION_MODEL,
+            )
+        ]
+    )
+    media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
+
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language="en"
+    )
+
+    assert result.save_note == "Saved: Sign Café, a café"
+    content = escalation.requests[0].messages[1].content
+    assert isinstance(content, list) and content[0].startswith("note_language=en\n")
+
+
+async def test_the_save_note_survives_a_retry_and_an_older_output_has_none(
+    tmp_path: Path,
+) -> None:
+    text = FakeGenerator([structured_reply(open_extraction())])
+    result = await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language="tr")
+
+    output = result.to_output("test-prompts-1")
+    older = {
+        key: value for key, value in output.items() if key not in {SAVE_NOTE_FIELD, "note_language"}
+    }
+
+    assert ExtractionResult.from_output(output) == result
+    assert (result.save_note, result.note_language) == (SAVE_NOTE, "tr")
+    restored = ExtractionResult.from_output(older)
+    assert (restored.save_note, restored.note_language) == (None, None)
+
+
+async def test_a_reply_that_leaves_the_save_note_key_out_keeps_its_extraction(
+    tmp_path: Path,
+) -> None:
+    text = FakeGenerator([reply_without_save_note(open_extraction())])
+
+    result = await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language="de")
+
+    assert result.save_note is None
+    assert result.document == open_extraction()
+    assert len(text.requests) == 1
+
+
+async def test_an_escalation_that_leaves_the_save_note_key_out_keeps_its_entity(
+    tmp_path: Path,
+) -> None:
+    text = FakeGenerator([reply_without_save_note(place_extraction())])
+    escalation = FakeGenerator(
+        [reply_without_save_note(place_extraction(("Sign Café", None)), model=ESCALATION_MODEL)]
+    )
+    media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
+
+    result = await extractor(tmp_path, text, escalation).extract(
+        "place", POST, media, note_language="en"
+    )
+
+    assert result.escalation is Escalation.FOUND
+    assert result.document["entities"][0]["name"] == "Sign Café"  # type: ignore[index]
+    assert result.save_note is None
+
+
+async def test_a_reply_without_the_save_note_key_still_fails_on_broken_content(
+    tmp_path: Path,
+) -> None:
+    broken = {**open_extraction(), "category": ""}
+    text = FakeGenerator([reply_without_save_note(broken)])
+
+    with pytest.raises(ExtractionOutputError, match="category"):
+        await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language="en")

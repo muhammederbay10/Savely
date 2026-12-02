@@ -2,40 +2,26 @@ import dataclasses
 
 import pytest
 
-from app.agent.replies.messenger import MAX_QUICK_REPLIES, QuickReply
+from app.agent.replies.messenger import MAX_QUICK_REPLIES, MAX_TEXT_BYTES, QuickReply
 from app.agent.replies.templates import (
     ChoiceOption,
     ImportCount,
     ReplyWording,
     ReplyWordingUnavailableError,
-    SavedItemSummary,
     collection_confirmation,
     has_built_in_wording,
     import_progress,
     reply_wording,
-    save_confirmation,
+    save_note,
     which_one_question,
 )
 
-INCEPTION = SavedItemSummary(
-    category="movie",
-    name="Inception",
-    year=2010,
-    details=("Sci-fi",),
-    streaming_platforms=("Netflix",),
-    emoji="🎬",
-)
-CAR_REVIEW = SavedItemSummary(category="car review", details=("BMW M3",), emoji="🚗")
 ENGLISH = reply_wording("en")
 TURKISH = reply_wording("tr")
 # Wording a caller (the response agent, SAV-17) supplies for a language with no
 # built-in wording. Japanese stands for any such language.
 JAPANESE = ReplyWording(
-    saved_named="保存しました: {item}",
-    saved_as="{category}として保存しました",
-    in_collection="{collection}に",
     saved_to="{collection}に保存しました",
-    streaming_on="{platforms}で配信中",
     which_one="どれを保存しましたか",
     none_of_these="どれでもない",
     import_progress="{done}/{total}件をインポートしました…",
@@ -87,14 +73,12 @@ def test_empty_language_is_refused(language: str) -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("saved_named", "保存しました"),  # {item} missing
-        ("saved_as", "{category} {name}"),  # unknown placeholder
+        ("saved_to", "{collection} {name}"),  # unknown placeholder
         ("import_progress", "{done} of {total"),  # malformed
         ("which_one", "Which {item}?"),  # no placeholder allowed here
         ("none_of_these", "   "),
         ("list_separator", ""),
         ("saved_to", "Saved"),  # {collection} missing
-        ("in_collection", "in {category}"),  # unknown placeholder
     ],
 )
 def test_supplied_wording_with_wrong_placeholders_or_empty_text_is_refused(
@@ -107,12 +91,12 @@ def test_supplied_wording_with_wrong_placeholders_or_empty_text_is_refused(
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("saved_named", "Saved: {item:{unknown}}"),  # nested field: KeyError when rendered
-        ("saved_named", "Saved: {item!z}"),  # invalid conversion: ValueError when rendered
-        ("saved_named", "Saved: {item:.0}"),  # format spec that cuts the name to nothing
-        ("saved_named", "Saved: {item!r}"),  # valid conversion that still changes the value
-        ("saved_as", "Saved as {category:>40}"),  # padding
-        ("streaming_on", "on {platforms[0]}"),  # index: keeps one character
+        ("saved_to", "Saved to {collection:{unknown}}"),  # nested field: KeyError when rendered
+        ("saved_to", "Saved to {collection!z}"),  # invalid conversion: ValueError when rendered
+        ("saved_to", "Saved to {collection:.0}"),  # format spec that cuts the name to nothing
+        ("saved_to", "Saved to {collection!r}"),  # valid conversion that still changes the value
+        ("saved_to", "Saved to {collection:>40}"),  # padding
+        ("saved_to", "Saved to {collection[0]}"),  # index: keeps one character
         ("import_progress", "{done.real}/{total}"),  # attribute access
         ("import_progress_with_counts", "{done}/{total}… {counts!s}"),
     ],
@@ -124,65 +108,41 @@ def test_supplied_wording_allows_only_bare_named_placeholders(field: str, value:
 
 
 def test_bare_placeholders_keep_the_whole_caller_value() -> None:
-    wording = dataclasses.replace(ENGLISH, saved_named="Saved → {item} ✓")
-    summary = SavedItemSummary(category="movie", name="Spirited Away: 千と千尋の神隠し", year=2001)
+    wording = dataclasses.replace(ENGLISH, saved_to="Saved → {collection} ✓")
 
-    assert save_confirmation(summary, wording).text == (
-        "Saved → Spirited Away: 千と千尋の神隠し (2001) ✓"
+    assert collection_confirmation("Spirited Away: 千と千尋の神隠し", wording).text == (
+        "Saved → Spirited Away: 千と千尋の神隠し ✓"
     )
 
 
-# --- save confirmation -----------------------------------------------------------------------
+# --- save note -------------------------------------------------------------------------------
 
 
-def test_save_confirmation_for_a_named_item_in_english() -> None:
-    message = save_confirmation(INCEPTION, ENGLISH)
+def test_a_save_note_without_a_collection_says_nothing_about_collections() -> None:
+    message = save_note("Saved: White Pizza, a pizza place in Maslak", None)
 
-    assert message.text == "Saved: Inception (2010) · Sci-fi · on Netflix 🎬"
+    assert message.text == "Saved: White Pizza, a pizza place in Maslak"
     assert message.quick_replies == ()
     assert message.reply_to_message_id is None
 
 
-def test_save_confirmation_for_a_named_item_in_turkish() -> None:
-    message = save_confirmation(INCEPTION, TURKISH)
-
-    assert message.text == "Kaydedildi: Inception (2010) · Sci-fi · Netflix platformunda 🎬"
-
-
-def test_save_confirmation_without_a_name_says_the_open_category() -> None:
-    assert save_confirmation(CAR_REVIEW, ENGLISH).text == "Saved as 🚗 car review · BMW M3"
-    assert save_confirmation(CAR_REVIEW, TURKISH).text == "🚗 car review olarak kaydedildi · BMW M3"
-
-
-def test_save_confirmation_shows_open_values_exactly_as_given() -> None:
-    summary = SavedItemSummary(
-        category="ラーメン店",
-        details=("Kore mutfağı", "Brooklyn, NY"),
-        streaming_platforms=("Disney+", "MUBI"),
-    )
-
-    message = save_confirmation(summary, ENGLISH)
-
-    assert message.text == "Saved as ラーメン店 · Kore mutfağı · Brooklyn, NY · on Disney+, MUBI"
+@pytest.mark.parametrize(
+    ("note", "collection", "text"),
+    [
+        ("Saved: Inception, a sci-fi movie", "Food", "Saved: Inception, a sci-fi movie · 📁 Food"),
+        ("保存しました 一蘭、ラーメン店", "勉強", "保存しました 一蘭、ラーメン店 · 📁 勉強"),
+        ("تم الحفظ: نصيحة للمذاكرة", "دراسة", "تم الحفظ: نصيحة للمذاكرة · 📁 دراسة"),
+    ],
+)
+def test_a_save_note_shows_the_collection_the_user_named_as_given_with_no_words(
+    note: str, collection: str, text: str
+) -> None:
+    assert save_note(note, collection).text == text
 
 
-def test_save_confirmation_with_only_a_name() -> None:
-    summary = SavedItemSummary(category="restaurant", name="Kronotrop")
-
-    assert save_confirmation(summary, ENGLISH).text == "Saved: Kronotrop"
-
-
-def test_save_confirmation_names_the_collection_the_user_gave_exactly_as_written() -> None:
-    summary = dataclasses.replace(CAR_REVIEW, collection="勉強")
-
-    assert save_confirmation(summary, ENGLISH).text == "Saved as 🚗 car review · BMW M3 · in 勉強"
-    assert save_confirmation(summary, TURKISH).text == (
-        "🚗 car review olarak kaydedildi · BMW M3 · 勉強 koleksiyonunda"
-    )
-    assert (
-        save_confirmation(summary, JAPANESE).text
-        == "🚗 car reviewとして保存しました · BMW M3 · 勉強に"
-    )
+def test_a_save_note_longer_than_one_dm_is_refused() -> None:
+    with pytest.raises(ValueError, match="bytes"):
+        save_note("a" * MAX_TEXT_BYTES, "Food")
 
 
 @pytest.mark.parametrize(
@@ -285,23 +245,13 @@ def test_import_progress_refuses_impossible_numbers(done: int, total: int) -> No
 
 def test_every_template_uses_supplied_wording_for_a_third_language() -> None:
     wording = reply_wording("ja", localized=JAPANESE)
-    movie = SavedItemSummary(
-        category="映画",
-        name="千と千尋の神隠し",
-        year=2001,
-        streaming_platforms=("Netflix", "U-NEXT"),
-    )
-    ramen = SavedItemSummary(category="ラーメン店", details=("一蘭",), emoji="🍜")
     options = [
         ChoiceOption(label="一蘭 渋谷店", payload="a"),
         ChoiceOption(label="一蘭 新宿店", payload="b"),
     ]
     counts = [ImportCount(label="件のお店", count=12), ImportCount(label="本の映画", count=3)]
 
-    assert save_confirmation(movie, wording).text == (
-        "保存しました: 千と千尋の神隠し (2001) · Netflix、U-NEXTで配信中"
-    )
-    assert save_confirmation(ramen, wording).text == "🍜 ラーメン店として保存しました · 一蘭"
+    assert collection_confirmation("映画", wording).text == "映画に保存しました"
     question = which_one_question(options, none_payload="none", wording=wording)
     assert question.text == "どれを保存しましたか\n1. 一蘭 渋谷店\n2. 一蘭 新宿店"
     assert [button.title for button in question.quick_replies] == [

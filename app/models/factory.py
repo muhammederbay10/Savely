@@ -32,6 +32,13 @@ from app.models.openrouter.transport import (
     build_http_client,
     endpoint_url,
 )
+from app.models.timed import (
+    ModelRole,
+    TimedClassifier,
+    TimedEmbedder,
+    TimedGenerator,
+    TimedTranscriber,
+)
 
 
 @dataclass(frozen=True)
@@ -124,6 +131,24 @@ def build_model_clients(settings: ModelSettings, http_client: httpx.AsyncClient)
             dimensions=settings.embedding_dimension,
             timeout_seconds=settings.embedding_timeout_seconds,
         ),
+    )
+
+
+def timed_model_clients(models: ModelClients) -> ModelClients:
+    """Wrap every client so that each call logs its duration (`app.models.timed`, SAV-40).
+
+    Args:
+        models: The clients from `build_model_clients`, or fakes.
+
+    Returns:
+        The same clients, each behind its timing wrapper.
+    """
+    return ModelClients(
+        classifier=TimedClassifier(models.classifier),
+        transcriber=TimedTranscriber(models.transcriber),
+        text_generator=TimedGenerator(models.text_generator, ModelRole.TEXT),
+        escalation_generator=TimedGenerator(models.escalation_generator, ModelRole.ESCALATION),
+        embedder=TimedEmbedder(models.embedder),
     )
 
 

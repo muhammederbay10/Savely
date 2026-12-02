@@ -21,17 +21,28 @@ null, keeps the text model's answer (`NOT_FOUND`). A reply that breaks the
 schema fails the step, as the text model's does. A reel shared by DM has no
 stored media, so it can't be escalated; its unnamed mentions are kept.
 
+**The save note** (decision record 0021). The same call also writes the line
+the user gets after the save ("Saved: White Pizza, a pizza place in Maslak"),
+in the user's language, from the facts it extracted: one extra field next to
+the type's schema, so no other model call is made. The note is kept apart from
+the extraction, so it never becomes one of the item's searchable values. When
+the escalation's answer is kept, its note is used. A note the model left out
+is `None`; the confirm step then sends a short English note and says why.
+
 A reply that doesn't follow the schema is an error, and the job is tried again.
 Its content is never quoted in the error.
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from typing import Final, Self
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError, create_model
 
+from app.agent.replies.templates import FALLBACK_LANGUAGE
 from app.models.base import (
     ContentPart,
     GenerationRequest,
@@ -52,6 +63,9 @@ from app.types.registry import ContentTypeRegistry
 logger = logging.getLogger(__name__)
 
 _SCHEMA_NAME: Final = "saved_post_extraction"
+# The field the text model writes the save note in, next to the type's schema
+# (`_with_save_note` declares it by this name).
+SAVE_NOTE_FIELD: Final = "save_note"
 _SECTION_BREAK: Final = "\n\n"
 
 
@@ -83,6 +97,11 @@ class ExtractionResult:
         text_model: The text model that answered.
         escalation_model: The escalation model that answered, if it was asked.
         costs: The charges of the text and escalation calls.
+        save_note: The line for the user saying what was saved, from the reply
+            whose document is kept; `None` when the model wrote none, or the
+            step finished before save notes existed.
+        note_language: The user's language the note was asked in; `None` when
+            it was unknown and the note was asked in `FALLBACK_LANGUAGE`.
     """
 
     document: dict[str, object]
@@ -90,6 +109,8 @@ class ExtractionResult:
     text_model: str
     escalation_model: str | None
     costs: CallCosts
+    save_note: str | None
+    note_language: str | None
 
     def to_output(self, prompts_version: str) -> dict[str, object]:
         """Return the step's output for `enrichment_run.output`.
@@ -108,6 +129,8 @@ class ExtractionResult:
             "escalation_model": self.escalation_model,
             "costs": self.costs.to_output(),
             "prompts_version": prompts_version,
+            SAVE_NOTE_FIELD: self.save_note,
+            "note_language": self.note_language,
         }
 
     @classmethod
@@ -126,15 +149,19 @@ class ExtractionResult:
         document = output.get("document")
         if not isinstance(document, dict):
             raise ValueError("the extract step's output has no document")
-        text_model = output.get("text_model")
-        escalation_model = output.get("escalation_model")
         return cls(
             document=document,
             escalation=Escalation(str(output.get("escalation"))),
-            text_model=text_model if isinstance(text_model, str) else "",
-            escalation_model=escalation_model if isinstance(escalation_model, str) else None,
+            text_model=_optional_text(output.get("text_model")) or "",
+            escalation_model=_optional_text(output.get("escalation_model")),
             costs=CallCosts.from_output(output.get("costs")),
+            save_note=_optional_text(output.get(SAVE_NOTE_FIELD)),
+            note_language=_optional_text(output.get("note_language")),
         )
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 @dataclass(frozen=True)
@@ -186,45 +213,42 @@ class Extractor:
         self._max_output_tokens = max_output_tokens
 
     async def extract(
-        self, type_name: str | None, post: PostText, media: StoredMedia
+        self,
+        type_name: str | None,
+        post: PostText,
+        media: StoredMedia,
+        *,
+        note_language: str | None,
     ) -> ExtractionResult:
-        """Extract an item's open category, tags, summary and type fields.
+        """Extract an item's open category, tags, summary and type fields, and its save note.
 
         Args:
             type_name: The built-in type, or `None` for an item without one.
             post: The text to read.
             media: What the fetch step kept, for the escalation.
+            note_language: The user's language from their profile, which the
+                save note is written in; `None` while unknown, and then the
+                note is asked in `FALLBACK_LANGUAGE`.
 
         Returns:
-            The checked extraction, and whether the escalation ran.
+            The checked extraction, its save note, and whether the escalation ran.
 
         Raises:
             ModelError: If a model call failed, or its reply didn't follow the schema.
             MediaNotFoundError: If the stored media for an escalation is gone.
         """
-        schema = self._registry.extraction_schema(type_name)
-        input_text = self._input_text(post)
-        text_reply = await self._ask(
+        schema = _with_save_note(
+            self._registry.extraction_schema(type_name), self._prompts.save_note_description
+        )
+        input_text = self._input_text(post, note_language or FALLBACK_LANGUAGE)
+        extraction, model, costs = await self._ask(
             self._text_generator, self._prompts.extraction_system, [input_text], schema
         )
-        extraction, model, costs = text_reply
         if not _needs_escalation(self._registry, type_name, extraction):
-            return ExtractionResult(
-                document=extraction.model_dump(mode="json"),
-                escalation=Escalation.NOT_NEEDED,
-                text_model=model,
-                escalation_model=None,
-                costs=costs,
-            )
+            return _result(extraction, Escalation.NOT_NEEDED, model, None, costs, note_language)
         if media.kind is None or media.media_key is None:
             logger.info("extraction_escalation_without_media", extra={"type": type_name})
-            return ExtractionResult(
-                document=extraction.model_dump(mode="json"),
-                escalation=Escalation.NO_MEDIA,
-                text_model=model,
-                escalation_model=None,
-                costs=costs,
-            )
+            return _result(extraction, Escalation.NO_MEDIA, model, None, costs, note_language)
         escalated, escalation_model, escalation_costs = await self._ask(
             self._escalation_generator,
             self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
@@ -237,17 +261,19 @@ class Extractor:
             "extraction_escalated",
             extra={"type": type_name, "found_entity": found, "kept_escalation": kept},
         )
-        return ExtractionResult(
-            document=(escalated if kept else extraction).model_dump(mode="json"),
-            escalation=Escalation.FOUND if found else Escalation.NOT_FOUND,
-            text_model=model,
-            escalation_model=escalation_model,
-            costs=costs + escalation_costs,
+        return _result(
+            escalated if kept else extraction,
+            Escalation.FOUND if found else Escalation.NOT_FOUND,
+            model,
+            escalation_model,
+            costs + escalation_costs,
+            note_language,
         )
 
-    def _input_text(self, post: PostText) -> str:
+    def _input_text(self, post: PostText, note_language: str) -> str:
         missing = self._prompts.missing_value
         return self._prompts.extraction_input.format(
+            note_language=note_language,
             collection=post.collection or missing,
             caption=post.caption or missing,
             transcript=post.transcript or missing,
@@ -287,7 +313,7 @@ class Extractor:
                 model=result.model,
             )
         try:
-            extraction = schema.model_validate(result.structured)
+            extraction = schema.model_validate(_with_absent_note_as_null(result.structured))
         except ValidationError as error:
             locations = ", ".join(".".join(map(str, issue["loc"])) for issue in error.errors())
             raise ExtractionOutputError(
@@ -298,12 +324,91 @@ class Extractor:
             ) from None
         return extraction, result.model, CallCosts().add(result.cost_usd)
 
+    async def ask_escalation_model(
+        self, type_name: str | None, post: PostText, media: list[Video | Image]
+    ) -> tuple[Extraction, str, CallCosts]:
+        """Send only the escalation request, for any type, with the media given.
+
+        This is the request `extract` sends to the video model, word for word:
+        the same wording, the type's schema and the same settings. Unlike
+        `extract`, it runs for every type, also one without a resolver or none,
+        and takes the media directly, so the video-model comparison
+        (`scripts/spikes/video_models`, SAV-61) can send any post. The live
+        pipeline doesn't call it; a test keeps its request equal to `extract`'s.
+
+        Args:
+            type_name: The built-in type, or `None` for a post without one.
+            post: The text the model reads next to the media.
+            media: What the model looks at, in order: the video or the image,
+                or frames of a video for a model that takes no video.
+
+        Returns:
+            The checked extraction, the model that answered, and the call's charge.
+
+        Raises:
+            ModelError: If the call failed, or its reply didn't follow the schema.
+            UnknownContentTypeError: If `type_name` is not a registered type.
+        """
+        return await self._ask(
+            self._escalation_generator,
+            self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
+            [self._input_text(post), *media],
+            self._registry.extraction_schema(type_name),
+        )
+
 
 def _has_informative_mention(extraction: Extraction) -> bool:
     """Whether the extraction lists a mention with at least one field that is not null."""
     if not isinstance(extraction, EntityExtraction):
         return False
     return any(mention.model_dump(exclude_none=True) for mention in extraction.entities)
+
+
+def _with_absent_note_as_null(structured: Mapping[str, object]) -> Mapping[str, object]:
+    """Read a reply that left the save note out as one whose note is null.
+
+    The schema sent to the provider still requires the key. A reply without it
+    keeps its extraction, and the confirm step sends the English fallback;
+    anything else wrong in the reply still fails validation.
+    """
+    if SAVE_NOTE_FIELD in structured:
+        return structured
+    return {**structured, SAVE_NOTE_FIELD: None}
+
+
+@cache
+def _with_save_note(schema: type[Extraction], description: str) -> type[Extraction]:
+    """Return the type's schema with the save note added, so one call writes both.
+
+    The note may be null, so a reply without one still keeps its extraction.
+    """
+    return create_model(
+        schema.__name__,
+        __base__=schema,
+        __module__=schema.__module__,
+        save_note=(str | None, Field(description=description)),
+    )
+
+
+def _result(
+    extraction: Extraction,
+    escalation: Escalation,
+    text_model: str,
+    escalation_model: str | None,
+    costs: CallCosts,
+    note_language: str | None,
+) -> ExtractionResult:
+    """Split the reply into the type's extraction and the save note."""
+    note = getattr(extraction, SAVE_NOTE_FIELD)
+    return ExtractionResult(
+        document=extraction.model_dump(mode="json", exclude={SAVE_NOTE_FIELD}),
+        escalation=escalation,
+        text_model=text_model,
+        escalation_model=escalation_model,
+        costs=costs,
+        save_note=note if isinstance(note, str) else None,
+        note_language=note_language,
+    )
 
 
 def _needs_escalation(

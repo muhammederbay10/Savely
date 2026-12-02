@@ -19,11 +19,18 @@ up to `CHAT_MAX_TRIES` runs; the last one sends the error message instead.
 store outside Postgres: ingestion's Redis state and jobs, the pending deletion
 request, short-term memory and the media store.
 
+**Timing** (SAV-40). Each try logs `chat_job_started` with how long it
+waited in the queue, under a random `chat_run_id` that every timing record of
+the try carries; no id of the user or the message is logged. Every model call
+logs its duration (`app.models.timed`), and the agent times its own steps and
+tool calls (`docs/development.md`, "Timing")
+
 The job's arguments are ids, and its result is the outcome's name, so neither
 holds a message or any other content.
 """
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -58,20 +65,22 @@ from app.config.retrieval import get_retrieval_settings
 from app.db.deletion import UserDataEraser
 from app.db.session import create_engine, create_session_factory
 from app.ingestion.erasure import IngestionDataEraser
-from app.ingestion.jobs import ANSWER_CHAT_MESSAGE_JOB, CHAT_QUEUE, ArqJobQueue
+from app.ingestion.jobs import ANSWER_CHAT_MESSAGE_JOB, CHAT_QUEUE, ArqJobQueue, queue_waits
 from app.ingestion.prompts import ROUTING_PROMPTS
 from app.ingestion.session_state import RedisIngestionState
 from app.ingestion.text_routing import TextRouter
-from app.logging_config import configure_logging
+from app.logging_config import configure_logging, log_context
 from app.memory.conversation import ConversationStore
 from app.memory.session import SessionMemory
 from app.models.base import Classifier, Embedder
-from app.models.factory import build_model_clients, open_http_client
+from app.models.factory import build_model_clients, open_http_client, timed_model_clients
 from app.pipeline.media.storage import LocalMediaStore
 from app.pipeline.prompts import PIPELINE_PROMPTS
 from app.pipeline.vocabulary.corrections import ItemCorrection
 from app.pipeline.vocabulary.normalize import Normalizer, VocabularyRules
 from app.types.registry import CONTENT_TYPES
+
+logger = logging.getLogger(__name__)
 
 # Where the worker keeps what its jobs share, in arq's context.
 _RESOURCES: Final = "chat_resources"
@@ -119,14 +128,21 @@ async def answer_chat_message(ctx: JobContext, *, user_id: str, message_receipt_
     """
     resources: ChatWorkerResources = ctx[_RESOURCES]
     job_try: int = ctx[_JOB_TRY]
-    try:
-        outcome = await resources.responder.respond(
-            uuid.UUID(user_id),
-            uuid.UUID(message_receipt_id),
-            last_try=job_try >= resources.max_tries,
+    # Random, so the try's timing records belong together without naming the user.
+    run_id = uuid.uuid4().hex
+    with log_context(chat_run_id=run_id, job_try=job_try):
+        logger.info(
+            "chat_job_started",
+            extra={"chat_run_id": run_id, "job_try": job_try, **queue_waits(ctx)},
         )
-    except RetryLaterError as error:
-        raise Retry(defer=resources.retry_delay_seconds * job_try) from error
+        try:
+            outcome = await resources.responder.respond(
+                uuid.UUID(user_id),
+                uuid.UUID(message_receipt_id),
+                last_try=job_try >= resources.max_tries,
+            )
+        except RetryLaterError as error:
+            raise Retry(defer=resources.retry_delay_seconds * job_try) from error
     return outcome.value
 
 
@@ -165,6 +181,7 @@ def build_toolbox(
         max_value_length=pipeline_settings.vocab_max_value_length,
         phone_min_digits=pipeline_settings.vocab_phone_min_digits,
         match_candidates=pipeline_settings.vocab_match_candidates,
+        normalize_concurrency=pipeline_settings.vocab_normalize_concurrency,
     )
     deletion_requests = RedisDeletionRequests(redis)
     eraser = UserDataEraser(
@@ -236,7 +253,7 @@ async def start_worker(ctx: JobContext) -> None:
     sessions = create_session_factory(engine)
     model_http = open_http_client(model_settings)
     messenger_http = httpx.AsyncClient()
-    models = build_model_clients(model_settings, model_http)
+    models = timed_model_clients(build_model_clients(model_settings, model_http))
     redis: ArqRedis = ctx[_REDIS]
     toolbox = build_toolbox(
         sessions,
