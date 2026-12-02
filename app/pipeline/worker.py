@@ -207,6 +207,9 @@ async def start_worker(ctx: JobContext) -> None:
             timeout_seconds=pipeline_settings.failure_notice_timeout_seconds,
             max_output_tokens=pipeline_settings.failure_notice_max_output_tokens,
         ),
+        # The part of the recording allowance the wording may not use.
+        send_reserve_seconds=pipeline_settings.indexing_failure_recording_seconds
+        - pipeline_settings.failure_notice_timeout_seconds,
     )
     steps = PipelineSteps(
         fetcher=MediaFetcher(

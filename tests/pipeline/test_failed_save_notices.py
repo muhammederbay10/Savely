@@ -21,18 +21,22 @@ from datetime import datetime, timedelta
 import pytest
 from arq.connections import ArqRedis
 from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.agent.replies.messenger import OutgoingMessage, SendResult
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.db.deletion import UserDataEraser
 from app.db.models import EnrichmentRun, ItemStatus, SavedItem, User
 from app.ingestion.erasure import IngestionDataEraser
 from app.ingestion.jobs import ArqJobQueue
 from app.ingestion.session_state import RedisIngestionState
+from app.models.base import GenerationRequest, GenerationResult
 from app.models.errors import ModelCreditsError, ModelUnavailableError
 from app.pipeline.indexer import IndexOutcome
 from tests.agent.support import NOW, build_messenger
+from tests.pipeline.conftest import hold_owner_lock
 from tests.pipeline.harness import MAX_TRIES, Pipeline, add_item, add_user, load
-from tests.pipeline.notices import notice_text
+from tests.pipeline.notices import NoticeModel, notice_text
 from tests.pipeline.recovery.test_sweeper import STALE_AFTER, sweeper
 from tests.pipeline.support import RecordingMessenger, capture_event
 from tests.pipeline.test_worker_deadline import age
@@ -298,3 +302,59 @@ async def test_deletion_waits_for_a_notice_being_sent_then_erases_everything(
 
     assert notices(pipeline) == [notice_text("tr")]
     assert await rows_left(pipeline, user_id) == (0, 0)
+
+
+# --- The notice's wording never uses up the time left to send it (review of 42fc163) ---
+
+# The failure must be recorded and the notice sent within this; the wording may
+# take NOTICE_TIMEOUT of it, the rest is kept for sending.
+RECORDING_SECONDS = 1.0
+NOTICE_TIMEOUT = 0.8
+# How long "delete my data" (or another writer) holds the owner's row when the
+# failure is recorded: longer than RECORDING_SECONDS - NOTICE_TIMEOUT.
+OWNER_LOCKED_SECONDS = 0.5
+
+
+class SilentNoticeModel(NoticeModel):
+    """A text model that never answers, as a stalled provider."""
+
+    async def generate(self, request: GenerationRequest) -> GenerationResult:
+        self.requests.append(request)
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+async def test_wording_that_stalls_after_a_slow_recording_still_leaves_time_for_the_fallback(
+    pipeline: Pipeline, committed_engine: AsyncEngine
+) -> None:
+    pipeline.notice_model = SilentNoticeModel()
+    user_id = await add_user(pipeline.sessions, language="tr")
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    locked = asyncio.Event()
+    holds: list[asyncio.Task[None]] = []
+
+    async def lock_owner_then_fail() -> None:
+        # The owner's row is locked when the job records the failure, so the
+        # recording allowance is partly used up before the notice is written.
+        holds.append(
+            asyncio.create_task(
+                hold_owner_lock(committed_engine, user_id, OWNER_LOCKED_SECONDS, locked)
+            )
+        )
+        await locked.wait()
+        raise ModelUnavailableError("synthetic outage", operation="decide", model="fake/model")
+
+    pipeline.classifier.before_decide = lock_owner_then_fail
+
+    outcome = await pipeline.indexer(
+        max_tries=1,
+        failure_recording_seconds=RECORDING_SECONDS,
+        notice_timeout_seconds=NOTICE_TIMEOUT,
+    ).index(user_id, item_id)
+    await asyncio.gather(*holds)
+
+    assert outcome is IndexOutcome.FAILED
+    assert notices(pipeline) == [EMERGENCY_ERROR_TEXT]
+    run = await confirm_run(pipeline, item_id)
+    assert run is not None and run.output is not None
+    assert (run.status, run.output["notice_source"]) == ("done", "generic_error")

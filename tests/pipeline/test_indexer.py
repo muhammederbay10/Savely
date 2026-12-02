@@ -14,7 +14,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.replies.messenger import OutgoingMessage, SendResult
-from app.agent.replies.templates import reply_wording
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.db.models import EnrichmentRun, ItemStatus, SavedItem, Vocabulary
 from app.logging_config import configure_logging
 from app.models.base import TranscriptionAttempt, YesNoAnswer
@@ -551,7 +551,7 @@ async def test_a_failed_notice_model_sends_the_generic_error_line_instead(
 
     assert await pipeline.indexer().index(user_id, item_id) is IndexOutcome.FAILED
 
-    assert [text for _, text in pipeline.messenger.sent] == [reply_wording("en").error]
+    assert [text for _, text in pipeline.messenger.sent] == [EMERGENCY_ERROR_TEXT]
     confirm = (await runs_of(pipeline, item_id))["confirm"]
     assert confirm.status == "done"
     assert (confirm.output["notice_source"], confirm.output["notice_problem"]) == (

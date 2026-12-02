@@ -132,6 +132,8 @@ class FailureNotifier:
         sessions: async_sessionmaker[AsyncSession],
         messenger: Messenger,
         writer: FailureNoticeWriter,
+        *,
+        send_reserve_seconds: float,
     ) -> None:
         """Create the notifier.
 
@@ -139,12 +141,22 @@ class FailureNotifier:
             sessions: Opens a database session.
             messenger: Sends the DM.
             writer: Writes the notice in the user's language.
+            send_reserve_seconds: The time kept for sending and recording when
+                the caller has a deadline: the wording must be ready this long
+                before it. `INDEXING_FAILURE_RECORDING_SECONDS` minus
+                `FAILURE_NOTICE_TIMEOUT_SECONDS`.
+
+        Raises:
+            ValueError: If `send_reserve_seconds` is not positive.
         """
+        if send_reserve_seconds <= 0:
+            raise ValueError("send_reserve_seconds must be positive")
         self._sessions = sessions
         self._messenger = messenger
         self._writer = writer
+        self._send_reserve_seconds = send_reserve_seconds
 
-    async def send(self, claimed: FailureNotice) -> None:
+    async def send(self, claimed: FailureNotice, *, send_by: float | None = None) -> None:
         """Send the notice once while holding the user, then record its outcome.
 
         Nothing is sent or written when the user or the item is gone, or the
@@ -153,10 +165,14 @@ class FailureNotifier:
 
         Args:
             claimed: What `claim_failure_notice` returned.
+            send_by: The caller's deadline on the event loop's clock, if it has
+                one. The wording stops `send_reserve_seconds` before it, so a
+                stalled model still leaves time to send the generic error line.
         """
+        write_by = None if send_by is None else send_by - self._send_reserve_seconds
         try:
             async with self._sessions.begin() as session:
-                confirmation = await self._send_held(session, claimed)
+                confirmation = await self._send_held(session, claimed, write_by)
         except SQLAlchemyError as error:
             logger.error(
                 "failure_notice_not_recorded",
@@ -178,7 +194,7 @@ class FailureNotifier:
         )
 
     async def _send_held(
-        self, session: AsyncSession, claimed: FailureNotice
+        self, session: AsyncSession, claimed: FailureNotice, write_by: float | None
     ) -> Confirmation | None:
         """Read, write, send and record, holding the user and the claim.
 
@@ -194,7 +210,7 @@ class FailureNotifier:
         item = await load_item(session, claimed.saved_item_id)
         if item is None or item.user_id != claimed.user_id:
             return None
-        confirmation, wording = await self._write_and_send(session, item)
+        confirmation, wording = await self._write_and_send(session, item, write_by)
         await record_step(
             session,
             item.id,
@@ -210,7 +226,7 @@ class FailureNotifier:
         return confirmation
 
     async def _write_and_send(
-        self, session: AsyncSession, item: SavedItem
+        self, session: AsyncSession, item: SavedItem, write_by: float | None
     ) -> tuple[Confirmation, JsonObject]:
         """Write the notice and send it as a reply to the item's share.
 
@@ -225,7 +241,7 @@ class FailureNotifier:
             if profile_language is not None
             else (FALLBACK_LANGUAGE, LanguageChoice.FALLBACK_NO_LANGUAGE)
         )
-        notice = await self._writer.write(language, item.collection)
+        notice = await self._writer.write(language, item.collection, write_by=write_by)
         wording = notice.to_output(self._writer.prompts_version)
         message = OutgoingMessage(text=notice.text, reply_to_message_id=item.source_message_id)
         try:

@@ -319,7 +319,7 @@ class ItemIndexer:
         try:
             try:
                 async with deadline:
-                    return await self._index_within_deadline(attempt)
+                    return await self._index_within_deadline(attempt, deadline.when())
             except TimeoutError as error:
                 if not deadline.expired():
                     raise
@@ -344,7 +344,9 @@ class ItemIndexer:
             await self._fail(attempt, error)
             raise
 
-    async def _index_within_deadline(self, attempt: _Attempt) -> IndexOutcome:
+    async def _index_within_deadline(
+        self, attempt: _Attempt, run_ends_at: float | None
+    ) -> IndexOutcome:
         event = await self._payloads.capture(attempt.user_id, attempt.item_id)
         if event is None:
             logger.info("indexing_payload_missing", extra={"saved_item_id": str(attempt.item_id)})
@@ -352,7 +354,7 @@ class ItemIndexer:
         started = await self._start(attempt)
         if isinstance(started, IndexOutcome):
             if attempt.failure_notice is not None:
-                await self._failure_notifier.send(attempt.failure_notice)
+                await self._failure_notifier.send(attempt.failure_notice, send_by=run_ends_at)
             return started
         attempt.run = _Run(user_id=attempt.user_id, item_id=attempt.item_id, finished=started)
         await self._run_steps(attempt.run, event)
@@ -703,7 +705,7 @@ class ItemIndexer:
         record_by = asyncio.get_running_loop().time() + self._failure_recording_seconds
         try:
             async with asyncio.timeout_at(record_by):
-                await self._record_failure(attempt, error, item_status)
+                await self._record_failure(attempt, error, item_status, record_by)
         except TimeoutError:
             logger.error(
                 "indexing_failure_not_recorded",
@@ -714,13 +716,18 @@ class ItemIndexer:
             )
 
     async def _record_failure(
-        self, attempt: _Attempt, error: BaseException, item_status: ItemStatus
+        self,
+        attempt: _Attempt,
+        error: BaseException,
+        item_status: ItemStatus,
+        record_by: float,
     ) -> None:
         """Write the item's status and, once a step had started, that step's failure.
 
         A failure before the first step records no step, so every step that
-        already finished stays finished. An item failed for good that has a
-        collection gets the collection confirmation, after the commit.
+        already finished stays finished. An item failed for good gets its
+        failure notice after the commit, by `record_by`: its wording stops early
+        enough to leave time to send it (SAV-46).
         """
         failure_notice: FailureNotice | None = None
         try:
@@ -744,7 +751,7 @@ class ItemIndexer:
                         error=describe(error),
                     )
             if failure_notice is not None:
-                await self._failure_notifier.send(failure_notice)
+                await self._failure_notifier.send(failure_notice, send_by=record_by)
         except (SQLAlchemyError, OSError) as record_error:
             # The database is what failed; the job's own outcome still stands.
             logger.error(

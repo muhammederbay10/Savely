@@ -42,7 +42,8 @@ FAILURE_RECORDING_SECONDS = 10.0
 MAX_TRIES = 3
 STALE_AFTER_SECONDS = 300.0
 SWEEP_BATCH_SIZE = 10
-NOTICE_TIMEOUT_SECONDS = 5.0
+# Unless a test sets it, the wording gets this share of the recording allowance.
+NOTICE_SHARE_OF_RECORDING = 0.5
 NOTICE_MAX_OUTPUT_TOKENS = 400
 RULES = VocabularyRules(
     privacy_min_probability=0.9,
@@ -109,17 +110,30 @@ class Pipeline:
     def store(self) -> LocalMediaStore:
         return LocalMediaStore(self.media_root)
 
-    def notifier(self, sessions: object | None = None) -> FailureNotifier:
+    def notifier(
+        self,
+        sessions: object | None = None,
+        *,
+        notice_timeout_seconds: float | None = None,
+        failure_recording_seconds: float = FAILURE_RECORDING_SECONDS,
+    ) -> FailureNotifier:
         """Build the failure notifier on the pipeline's messenger and notice model."""
+        notice_timeout = (
+            failure_recording_seconds * NOTICE_SHARE_OF_RECORDING
+            if notice_timeout_seconds is None
+            else notice_timeout_seconds
+        )
         return FailureNotifier(
             sessions or self.sessions,  # type: ignore[arg-type]
             self.messenger,
             FailureNoticeWriter(
                 self.notice_model,
                 FAILURE_NOTICE_PROMPTS,
-                timeout_seconds=NOTICE_TIMEOUT_SECONDS,
+                timeout_seconds=notice_timeout,
                 max_output_tokens=NOTICE_MAX_OUTPUT_TOKENS,
             ),
+            # As the worker builds it: what the wording may not use is kept for sending.
+            send_reserve_seconds=failure_recording_seconds - notice_timeout,
         )
 
     def normalizer(self) -> Normalizer:
@@ -133,6 +147,7 @@ class Pipeline:
         run_deadline_seconds: float = RUN_DEADLINE_SECONDS,
         failure_recording_seconds: float = FAILURE_RECORDING_SECONDS,
         max_tries: int = MAX_TRIES,
+        notice_timeout_seconds: float | None = None,
     ) -> ItemIndexer:
         """Build the indexer; tests may swap in failing sessions or payloads."""
         store = self.store
@@ -174,7 +189,11 @@ class Pipeline:
             steps,
             CONTENT_TYPES,
             TEST_PROMPTS,
-            self.notifier(sessions),
+            self.notifier(
+                sessions,
+                notice_timeout_seconds=notice_timeout_seconds,
+                failure_recording_seconds=failure_recording_seconds,
+            ),
             alias_min_probability=RULES.alias_min_probability,
             run_deadline_seconds=run_deadline_seconds,
             failure_recording_seconds=failure_recording_seconds,

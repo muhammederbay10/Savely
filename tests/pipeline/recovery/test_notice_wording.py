@@ -9,9 +9,10 @@ from dataclasses import replace
 import pytest
 
 from app.agent.replies.messenger import MAX_TEXT_BYTES
-from app.agent.replies.templates import reply_wording
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.models.base import GenerationRequest, GenerationResult
 from app.models.errors import ModelCreditsError, ModelUnavailableError
+from app.pipeline.recovery.failure_notice import FailureNotifier
 from app.pipeline.recovery.notice_wording import (
     FAILURE_NOTICE_PROMPTS,
     FailureNoticeWriter,
@@ -22,7 +23,7 @@ from tests.pipeline.notices import NoticeModel, notice_reply, notice_text
 
 TIMEOUT_SECONDS = 0.2
 MAX_OUTPUT_TOKENS = 400
-GENERIC_ERROR = reply_wording("en").error
+GENERIC_ERROR = EMERGENCY_ERROR_TEXT
 
 
 def writer(model: object, timeout_seconds: float = TIMEOUT_SECONDS) -> FailureNoticeWriter:
@@ -146,3 +147,37 @@ def test_an_input_without_exactly_its_placeholders_is_refused(template: str) -> 
 def test_blank_wording_is_refused() -> None:
     with pytest.raises(ValueError, match="system"):
         replace(FAILURE_NOTICE_PROMPTS, system="  ")
+
+
+async def test_with_no_time_left_before_the_callers_deadline_the_model_is_not_asked() -> None:
+    model = NoticeModel()
+    past = asyncio.get_running_loop().time()
+
+    notice = await writer(model).write("tr", None, write_by=past)
+
+    assert (notice.text, notice.problem) == (GENERIC_ERROR, NoticeProblem.NO_TIME_LEFT)
+    assert model.requests == []
+
+
+async def test_the_callers_deadline_cuts_a_slow_model_short_of_its_own_timeout() -> None:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    write_by = started + TIMEOUT_SECONDS / 4
+
+    notice = await writer(SlowModel(), timeout_seconds=TIMEOUT_SECONDS).write(
+        "tr", None, write_by=write_by
+    )
+
+    assert (notice.text, notice.problem) == (GENERIC_ERROR, NoticeProblem.TIMEOUT)
+    assert loop.time() - started < TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("reserve", [0.0, -1.0])
+def test_a_notifier_must_keep_some_time_for_sending(reserve: float) -> None:
+    with pytest.raises(ValueError, match="send_reserve_seconds"):
+        FailureNotifier(
+            None,  # type: ignore[arg-type]
+            NoticeModel(),  # type: ignore[arg-type]
+            writer(NoticeModel()),
+            send_reserve_seconds=reserve,
+        )

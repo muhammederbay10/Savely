@@ -25,10 +25,9 @@ from enum import StrEnum
 from typing import Final
 
 from app.agent.replies.messenger import MAX_TEXT_BYTES
-from app.agent.replies.templates import reply_wording
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.models.base import GenerationRequest, Generator, Message
 from app.models.errors import ModelError
-from app.pipeline.steps.confirm import FALLBACK_LANGUAGE
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +104,7 @@ class NoticeProblem(StrEnum):
 
     MODEL_ERROR = "model_error"
     TIMEOUT = "timeout"
+    NO_TIME_LEFT = "no_time_left"
     CUT_OFF = "cut_off"
     EMPTY = "empty"
     TOO_LONG = "too_long"
@@ -174,16 +174,30 @@ class FailureNoticeWriter:
         """The version of the wording the model is given."""
         return self._prompts.version
 
-    async def write(self, language: str, collection: str | None) -> NoticeText:
+    async def write(
+        self, language: str, collection: str | None, *, write_by: float | None = None
+    ) -> NoticeText:
         """Write the notice, or return the generic error line if the model can't.
+
+        The model gets `FAILURE_NOTICE_TIMEOUT_SECONDS`, cut short at `write_by`,
+        so the caller keeps the time it needs to send the notice whatever the
+        model does. With no time left, the model isn't asked.
 
         Args:
             language: The language to write in, a BCP 47 tag.
             collection: The collection the user named for the post; `None` if none.
+            write_by: When the wording must be ready, on the event loop's
+                clock (`loop.time()`); `None` for no limit but the timeout.
 
         Returns:
             The notice. Never raises for a model problem.
         """
+        loop = asyncio.get_running_loop()
+        stop_at = loop.time() + self._timeout_seconds
+        if write_by is not None:
+            if write_by <= loop.time():
+                return _fallback(NoticeProblem.NO_TIME_LEFT)
+            stop_at = min(stop_at, write_by)
         request = GenerationRequest(
             messages=(
                 Message(role="system", content=self._prompts.system),
@@ -199,7 +213,7 @@ class FailureNoticeWriter:
             max_output_tokens=self._max_output_tokens,
         )
         try:
-            async with asyncio.timeout(self._timeout_seconds):
+            async with asyncio.timeout_at(stop_at):
                 result = await self._generator.generate(request)
         except TimeoutError:
             return _fallback(NoticeProblem.TIMEOUT)
@@ -228,5 +242,4 @@ def _problem_of(text: str, finish_reason: str, collection: str | None) -> Notice
 def _fallback(problem: NoticeProblem, cost_usd: float | None = None) -> NoticeText:
     """The generic error line, the one fixed message (record 0020), in English for everyone."""
     logger.warning("failure_notice_fallback", extra={"problem": problem})
-    generic_error = reply_wording(FALLBACK_LANGUAGE).error
-    return NoticeText(generic_error, NoticeSource.GENERIC_ERROR, problem, cost_usd)
+    return NoticeText(EMERGENCY_ERROR_TEXT, NoticeSource.GENERIC_ERROR, problem, cost_usd)
