@@ -84,7 +84,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.deletion_requests import DeletionRequests, PendingDeletion
 from app.agent.replies.answers import NAME_SEPARATOR, ResultCard
 from app.agent.search.fallback import FallbackLevel
-from app.agent.search.normalization import NormalizationMethod
+from app.agent.search.normalization import NormalizationMethod, spelling_form
 from app.agent.search.query import (
     CountryRequiredError,
     FilterValue,
@@ -251,8 +251,9 @@ class AreaMatches:
     """The area one search asked for, and the results it offered in that area.
 
     Attributes:
-        area: The area, normalized: one value for all its spellings in the
-            user's saves, so two searches of the same area compare equal.
+        area: The area's spelling form (`spelling_form`), so two searches of
+            the same area compare equal however they wrote it, also when one
+            ran out of time before normalization.
         item_ids: The offered results in that area, best first.
     """
 
@@ -777,7 +778,7 @@ class UserTools:
             None
             if result.area is None or result.in_area is None
             else AreaMatches(
-                area=result.area,
+                area=spelling_form(result.area),
                 item_ids=tuple(card.item_id for card in cards if card.item_id in result.in_area),
             )
         )

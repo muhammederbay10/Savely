@@ -144,8 +144,10 @@ class SearchResult:
         availability_gaps: Streaming availability to fetch or refresh for the
             asking user's country.
         area: The area the query asked for, normalized: one value for all
-            its spellings in the user's saves; `None` when it asked for none.
-        in_area: The hits in that area; `None` when it asked for no area. An
+            its spellings in the user's saves, or as written when the time
+            budget ran out before normalization; `None` when it asked for none.
+        in_area: The hits in that area; `None` when it asked for no area, and
+            empty when the budget ran out before strict retrieval. An
             L2 hit is in it only when it is fully indexed and its own place or
             hint has the area, not when L2 widened it to the city.
     """
@@ -317,6 +319,11 @@ class HybridRetriever:
     async def _climb(self, session: AsyncSession, plan: SearchPlan, run: _Run) -> None:
         country = _country_of(plan.query)
         scope = ValueScope(user_id=plan.query.user_id, type=plan.query.type, country=country)
+        # Named before anything that can outlast the budget: a search that runs out
+        # of time still asked for its area, and confirmed no match in it yet.
+        run.area = _area_of(plan, {})
+        if run.area is not None:
+            run.in_area = frozenset()
         normalized, embedding = await asyncio.gather(
             self._normalizer.normalize(session, scope, plan.wordings),
             self._embed_text(plan.query.text, run),
