@@ -396,3 +396,176 @@ async def test_a_turn_without_an_area_search_lists_any_result(
 
     assert {card.item_id for card in answer.messages.results} == set(ids)
     assert len(under_test.generator.requests) == 2
+
+
+async def test_a_city_search_the_model_adds_later_is_never_an_area_match(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves
+) -> None:
+    in_area, city_only = area_saves.in_area.id, area_saves.city_only.id
+    city_search = {"type": "place", "filters": {"area": "İstanbul"}}
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls((SEARCH_ITEMS_TOOL, AREA_SEARCH)),
+            # The retest's widening: the model searches the city by itself.
+            tool_calls((SEARCH_ITEMS_TOOL, city_search)),
+            _answer("2 places in Kadıköy.", [in_area, city_only], outcome=AnswerOutcome.RESULTS),
+            _answer(
+                "I found 1 in Kadıköy. This one is elsewhere in İstanbul:",
+                [in_area],
+                [city_only],
+                outcome=AnswerOutcome.RESULTS,
+            ),
+        ],
+        retriever=_retriever_like_production(),
+    )
+
+    answer = await under_test.agent.answer(_turn(area_saves, "places in Kadıköy"))
+
+    # The city search alone can't tell: its result is in İstanbul.
+    city_results = _results(under_test.generator.requests[2], 1)
+    assert [(r["item_id"], r["in_area"]) for r in city_results] == [(str(city_only), True)]
+    assert _outside_area(city_only) in _system_messages(under_test.generator.requests[3])
+    assert [card.item_id for card in answer.messages.results] == [in_area, city_only]
+    assert answer.more_item_ids == ()
+
+
+async def test_areas_the_user_named_together_are_all_asked(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves
+) -> None:
+    async with session_factory() as session, session.begin():
+        moda = _place_item(
+            area_saves.user, "moda", place_fields(("Synthetic Moda Café", "Moda", None))
+        )
+        session.add(moda)
+    in_area = area_saves.in_area.id
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls(
+                (SEARCH_ITEMS_TOOL, AREA_SEARCH),
+                (SEARCH_ITEMS_TOOL, {"type": "place", "filters": {"area": "Moda"}}),
+            ),
+            _answer(
+                "1 in Kadıköy and 1 in Moda.", [in_area, moda.id], outcome=AnswerOutcome.RESULTS
+            ),
+        ],
+        retriever=_retriever_like_production(),
+    )
+
+    answer = await under_test.agent.answer(_turn(area_saves, "places in Kadıköy or Moda"))
+
+    assert [card.item_id for card in answer.messages.results] == [in_area, moda.id]
+    assert len(under_test.generator.requests) == 2
+
+
+async def test_a_new_area_search_never_carries_the_last_results_into_show_more(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves
+) -> None:
+    # The last answer showed one save; two others waited for "show more".
+    shown_before, waiting_a, waiting_b = (
+        area_saves.in_area.id,
+        area_saves.no_area.id,
+        area_saves.city_only.id,
+    )
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls((SEARCH_ITEMS_TOOL, {"type": "place", "filters": {"area": "Moda"}})),
+            _answer(
+                "None of your saves is in Moda. This one has no area saved:",
+                [],
+                [waiting_a],
+                outcome=AnswerOutcome.NO_RESULTS,
+            ),
+        ],
+        retriever=_retriever_like_production(),
+    )
+
+    answer = await under_test.agent.answer(
+        AgentTurn(
+            user_id=area_saves.user.id,
+            country=area_saves.user.country,
+            text="places in Moda",
+            working_set=(shown_before, waiting_a, waiting_b),
+            working_set_shown=1,
+        )
+    )
+
+    assert [card.item_id for card in answer.messages.results] == [waiting_a]
+    assert answer.more_item_ids == ()
+
+
+async def test_show_more_without_a_new_search_still_continues_the_last_results(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves
+) -> None:
+    shown_before, next_one, after_that = (
+        area_saves.in_area.id,
+        area_saves.no_area.id,
+        area_saves.city_only.id,
+    )
+    under_test = build_agent(
+        session_factory,
+        [_answer("The next one:", [next_one], outcome=AnswerOutcome.RESULTS)],
+        retriever=_retriever_like_production(),
+    )
+
+    answer = await under_test.agent.answer(
+        AgentTurn(
+            user_id=area_saves.user.id,
+            country=area_saves.user.country,
+            text="show more",
+            working_set=(shown_before, next_one, after_that),
+            working_set_shown=1,
+        )
+    )
+
+    assert [card.item_id for card in answer.messages.results] == [next_one]
+    assert answer.more_item_ids == (after_that,)
+
+
+@pytest.mark.parametrize("status", [ItemStatus.ENRICHING, ItemStatus.FAILED])
+async def test_a_save_not_fully_indexed_is_never_in_the_area(
+    session_factory: async_sessionmaker[AsyncSession], area_saves: AreaSaves, status: ItemStatus
+) -> None:
+    # Indexing stopped after extraction: the fields and caption name Kadıköy already.
+    async with session_factory() as session, session.begin():
+        partial = _place_item(
+            area_saves.user,
+            f"partial-{status}",
+            place_fields(("Synthetic Half Done", KADIKOY, None)),
+            caption="Synthetic lasagna place in Kadıköy",
+            status=status,
+        )
+        session.add(partial)
+    under_test = build_agent(
+        session_factory,
+        [
+            tool_calls((SEARCH_ITEMS_TOOL, AREA_SEARCH)),
+            _answer(
+                "2 places in Kadıköy.",
+                [area_saves.in_area.id, partial.id],
+                outcome=AnswerOutcome.RESULTS,
+                notice="Some results match less exactly.",
+            ),
+            _answer(
+                "1 place in Kadıköy; one more is still being saved.",
+                [area_saves.in_area.id],
+                [partial.id],
+                outcome=AnswerOutcome.RESULTS,
+                notice="Some results match less exactly.",
+            ),
+        ],
+        retriever=_retriever_like_production(),
+    )
+
+    answer = await under_test.agent.answer(_turn(area_saves, "places in Kadıköy"))
+
+    found = {
+        r["item_id"]: (r["still_indexing"], r["in_area"])
+        for r in _results(under_test.generator.requests[1])
+    }
+    assert found[str(partial.id)] == (True, False)
+    assert found[str(area_saves.in_area.id)] == (False, True)
+    assert _outside_area(partial.id) in _system_messages(under_test.generator.requests[2])
+    assert [card.item_id for card in answer.messages.results] == [area_saves.in_area.id, partial.id]

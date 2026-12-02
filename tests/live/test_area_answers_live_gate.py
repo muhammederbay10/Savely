@@ -115,3 +115,37 @@ def test_the_cases_cover_a_match_a_zero_match_and_several_languages() -> None:
     assert any(case.in_area is None for case in CASES)
     assert len({case.language for case in CASES}) >= MIN_LANGUAGES
     assert any(case.language != "en" for case in CASES)
+
+
+def test_a_passing_case_shows_its_intro_grouping_and_rejections_with_the_documented_options(
+    pytester: pytest.Pytester,
+) -> None:
+    """What a person reads must be in the emitted line, not only in logging `extra` fields."""
+    pytester.makepyfile(
+        test_emitted_area_case="""
+        from tests.live.test_area_answers_live import AreaCaseResult, logger
+
+        def test_emit():
+            result = AreaCaseResult(
+                case="en-places in Kadıköy",
+                run=1,
+                asked_area="Kadıköy",
+                answered_in="en",
+                intro="Synthetic intro: 1 in Kadıköy, 1 with no area saved.",
+                shown_areas=("Kadıköy", None),
+                outside_area_rejections=1,
+                model_calls=4,
+            )
+            logger.info("%s", result.line())
+        """
+    )
+
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "--log-cli-level=INFO")
+
+    result.assert_outcomes(passed=1)
+    output = result.stdout.str()
+    assert "area_case" in output
+    assert '"intro": "Synthetic intro: 1 in Kadıköy, 1 with no area saved."' in output
+    assert '"asked_area": "Kadıköy"' in output
+    assert '"shown_areas": ["Kadıköy", null]' in output
+    assert '"outside_area_rejections": 1' in output
