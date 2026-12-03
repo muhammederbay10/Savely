@@ -111,15 +111,17 @@ def _placeholders(field_name: str, text: str) -> frozenset[str]:
 
 # Approved by Muhammed on SAV-14 on 18 Nov 2026 (P1 and P2). The save note
 # (extraction's last rules, `{note_language}` and `save_note_description`) follows
-# his decisions on SAV-45 of 27 Nov and 1 Dec 2026 and is checked in its live
-# check. SAV-64 (2 Dec 2026) added the type check, the describes-post answer and
-# the video model's describing rule, from the owner-approved design (decision
-# record 0023); `2026-12-03.2` is the two wordings merged, unchanged. The
-# privacy-gate question is the one in docs/ARCHITECTURE.md §3.4, word for word.
-# Change the version with any change to the wording, and score the change on the
-# eval set.
+# his decisions on SAV-45 of 27 Nov and 1 Dec 2026. SAV-64 (2 Dec 2026) added the
+# type check, the describes-post answer and the video model's describing rule,
+# from the owner-approved design (decision record 0023). `2026-12-03.3`: the save
+# note's paragraph and `save_note_description` are the v5 wording Muhammed
+# approved on 3 Dec 2026 (SAV-64 comment 01a23d99-dcf4-7435-8ba4-99fa7b9e1ba0,
+# text in 01a23c83-b207-7d50-b590-636951da26f2): no English example notes, so a
+# post with no words still gets its note in the note language. The privacy-gate
+# question is the one in docs/ARCHITECTURE.md §3.4, word for word. Change the
+# version with any change to the wording, and score the change on the eval set.
 PIPELINE_PROMPTS: Final = PipelinePrompts(
-    version="2026-12-03.2",
+    version="2026-12-03.3",
     classify_type_question=(
         "What kind of saved post is this? Look at the video or image and read the caption. "
         "Pick the kind that fits, or 'none of these' if no kind fits well. "
@@ -142,24 +144,26 @@ PIPELINE_PROMPTS: Final = PipelinePrompts(
         "the summary in the post's language. Write the category, tags and every other open "
         "value in English, lower case, in a few plain words. Use null or an empty list when "
         "the post doesn't say.\n\n"
-        "Also write save_note, the one short line the user gets after saving the post, in the "
-        "language of the note language tag, whatever the post's language. It tells them what "
-        "they saved, from the post's own facts: its name, if the post gives one; what it is, "
-        "in a few plain words ('a pizza place', 'a horror movie', 'a study tip'); and where it "
-        "is, only if the post says. For example 'Saved: White Pizza, a pizza place in Maslak', "
-        "'Saved: Inception, a sci-fi movie' or 'Saved: a tip on spaced repetition'. For a list "
-        "post, say what the list is ('Saved: 5 cafés in Kadıköy'). Leave out what the post "
-        "doesn't say, and never guess a location. Never mention a collection, Instagram or the "
-        "user. Keep it under 15 words, with no line breaks."
+        "Also write save_note: one short line the user gets after saving the post. Write it "
+        "in the language given as 'Note language' in the post, even when the post has no "
+        "words or is in another language, and even though these instructions are in English. "
+        "Start it with the word for 'Saved' in that language and a colon. Then say what they "
+        "saved, from the post's own facts: its name, if the post gives one, copied exactly; "
+        "what it is, in a few plain words (the kind of place, film, video or tip); and where "
+        "it is, only if the post says. For a list post, say how many of what it lists, "
+        "without naming them. Leave out opinions, prices and anything the post doesn't say, "
+        "and never guess a location. Never mention a collection, Instagram or the user. Keep "
+        "it under 15 words, on one line, with no full stop at the end. Only save_note follows "
+        "the note language; the category, tags and every other open value stay in English as "
+        "above."
     ),
     extraction_input=(
         "Note language: {note_language}\nCollection: {collection}\nCaption: {caption}\n"
         "Transcript: {transcript}"
     ),
     save_note_description=(
-        "The one short line the user gets after saving the post, in the note language: what "
-        "they saved, e.g. 'Saved: White Pizza, a pizza place in Maslak'. Null if you can't "
-        "write one."
+        "The one short line the user gets after saving the post, in the note language. "
+        "Null if you can't write one."
     ),
     escalation_system=(
         "The caption and speech were not enough. Look at the media itself, including text on "

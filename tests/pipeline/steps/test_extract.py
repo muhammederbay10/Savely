@@ -9,6 +9,7 @@ import pytest
 from app.models.base import Image, Message, Video
 from app.models.fakes import FakeGenerator
 from app.pipeline.media.storage import LocalMediaStore
+from app.pipeline.prompts import PIPELINE_PROMPTS
 from app.pipeline.steps.extract import (
     DESCRIBES_POST_FIELD,
     SAVE_NOTE_FIELD,
@@ -655,3 +656,32 @@ async def test_an_escalation_ends_with_the_same_post_text_the_text_request_sent(
     assert post_text.startswith("note_language=tr\n")  # type: ignore[union-attr]
     assert escalation.requests[0].messages[1].content[-1] == post_text  # type: ignore[index]
     assert isinstance(escalation.requests[0].messages[1].content[0], Image)  # type: ignore[index]
+
+
+async def test_the_video_only_request_asks_the_approved_note_rules_in_the_users_language(
+    tmp_path: Path,
+) -> None:
+    # SAV-64 fix round 2: production wording (2026-12-03.3), no English example notes.
+    escalation = FakeGenerator([structured_reply(football_goal(), model=ESCALATION_MODEL)])
+    media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
+    production = Extractor(
+        FakeGenerator([]),
+        escalation,
+        CONTENT_TYPES,
+        PIPELINE_PROMPTS,
+        LocalMediaStore(tmp_path),
+        temperature=0.0,
+        max_output_tokens=800,
+    )
+
+    await production.extract(None, NO_TEXT, media, note_language="tr")
+
+    (request,) = escalation.requests
+    system = request.messages[0].content
+    assert isinstance(system, str)
+    assert "Write it in the language given as 'Note language' in the post" in system
+    assert "Saved:" not in system
+    assert request.messages[1].content[-1].startswith("Note language: tr\n")  # type: ignore[index]
+    assert request.output_schema is not None
+    note_field = request.output_schema.schema["properties"][SAVE_NOTE_FIELD]
+    assert note_field["description"] == PIPELINE_PROMPTS.save_note_description
