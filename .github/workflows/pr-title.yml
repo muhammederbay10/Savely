@@ -1,5 +1,6 @@
-# A pull request's title must follow Conventional Commits (AGENTS.md §2), with the
-# types this project uses, e.g. `feat: send each save note as a reply (SAV-41)`.
+# A pull request's title must be `<type>(SAV-N): <summary>` (AGENTS.md §2): a
+# Conventional Commits type this project uses, scoped by the ticket key, e.g.
+# `fix(SAV-55): let the model write chat wording`.
 name: PR title
 
 on:
@@ -20,15 +21,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check that the title follows Conventional Commits
+      - name: Check that the title names the change type and the ticket key
         # The title is passed as data, never pasted into the script.
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
-          pattern='^(feat|fix|docs|test|refactor|chore)(\([A-Za-z0-9._-]+\))?!?: [^[:space:]].*$'
+          pattern='^(feat|fix|docs|test|refactor|chore)\(SAV-[0-9]+\)!?: [^[:space:]].*$'
           if [[ "$TITLE" =~ $pattern ]]; then
-            echo "The title follows Conventional Commits."
+            echo "The title follows <type>(SAV-N): <summary>."
             exit 0
           fi
-          echo "::error title=PR title::Start the title with feat:, fix:, docs:, test:, refactor: or chore: and a space, e.g. 'fix: keep the area of a place (SAV-49)'. See AGENTS.md §2."
+          echo "::error title=PR title::Write the title as <type>(SAV-N): <summary>, where the type is feat, fix, docs, test, refactor or chore and SAV-N is the ticket key, e.g. 'fix(SAV-49): keep the area of a place'. See AGENTS.md §2."
           exit 1
