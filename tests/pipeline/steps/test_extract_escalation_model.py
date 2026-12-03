@@ -59,8 +59,8 @@ async def test_only_the_escalation_model_gets_the_wording_post_media_and_schema(
     (request,) = escalation.requests
     assert request.messages[0] == Message(role="system", content=ESCALATION_SYSTEM)
     assert request.messages[1].content == [
-        "note_language=ar\ncollection=Food\ncaption=synthetic caption\ntranscript=synthetic words",
         VIDEO,
+        "note_language=ar\ncollection=Food\ncaption=synthetic caption\ntranscript=synthetic words",
     ]
     assert request.output_schema is not None
     assert_type_schema_with_reply_fields(
@@ -72,7 +72,7 @@ async def test_only_the_escalation_model_gets_the_wording_post_media_and_schema(
     assert (costs.cost_usd, costs.calls, costs.unpriced_calls) == (0.001, 1, 0)
 
 
-async def test_frames_go_to_the_model_in_order_after_the_text(tmp_path: Path) -> None:
+async def test_frames_go_to_the_model_in_order_before_the_text(tmp_path: Path) -> None:
     frames: list[Video | Image] = [
         Image(data=bytes([index]), mime_type="image/jpeg") for index in range(3)
     ]
@@ -82,7 +82,7 @@ async def test_frames_go_to_the_model_in_order_after_the_text(tmp_path: Path) ->
         "place", POST, frames, note_language=None
     )
 
-    assert escalation.requests[0].messages[1].content[1:] == frames
+    assert escalation.requests[0].messages[1].content[:-1] == frames
 
 
 async def test_a_post_without_a_type_gets_the_shared_schema(tmp_path: Path) -> None:

@@ -158,7 +158,7 @@ async def test_no_entity_escalates_to_the_video_model_with_the_video(tmp_path: P
     assert result.escalation_model == ESCALATION_MODEL
     assert result.document["entities"][0]["name"] == "Sign Café"  # type: ignore[index]
     content = escalation.requests[0].messages[1].content
-    assert isinstance(content, list) and isinstance(content[1], Video)
+    assert isinstance(content, list) and isinstance(content[0], Video)
     assert escalation.requests[0].messages[0].content == (
         TEST_PROMPTS.extraction_system + "\n\n" + TEST_PROMPTS.escalation_system
     )
@@ -173,7 +173,7 @@ async def test_an_image_post_escalates_with_the_image(tmp_path: Path) -> None:
     await extractor(tmp_path, text, escalation).extract("movie", POST, media, note_language=None)
 
     content = escalation.requests[0].messages[1].content
-    assert isinstance(content, list) and isinstance(content[1], Image)
+    assert isinstance(content, list) and isinstance(content[0], Image)
 
 
 async def test_an_escalation_that_finds_nothing_keeps_the_text_extraction(tmp_path: Path) -> None:
@@ -325,10 +325,10 @@ async def test_a_post_with_no_text_goes_straight_to_the_video_model(
     assert text.requests == []
     assert len(escalation.requests) == 1
     content = escalation.requests[0].messages[1].content
-    assert content[0] == (  # type: ignore[index]
+    assert isinstance(content[0], Video)  # type: ignore[index]
+    assert content[1] == (  # type: ignore[index]
         "note_language=en\ncollection=(none)\ncaption=(none)\ntranscript=(none)"
     )
-    assert isinstance(content[1], Video)  # type: ignore[index]
     assert result.document == football_goal()
     assert result.escalation is Escalation.NOT_FOUND
     assert result.escalation_reason is EscalationReason.NO_TEXT
@@ -484,7 +484,7 @@ async def test_with_no_text_the_video_model_writes_the_note_in_the_users_languag
     )
 
     content = escalation.requests[0].messages[1].content
-    assert isinstance(content, list) and content[0].startswith("note_language=tr\n")
+    assert isinstance(content, list) and content[-1].startswith("note_language=tr\n")
     assert (result.save_note, result.note_language) == (note, "tr")
     assert SAVE_NOTE_FIELD not in result.document
     assert DESCRIBES_POST_FIELD not in result.document
@@ -560,7 +560,7 @@ async def test_the_escalation_that_found_the_entity_writes_the_note(tmp_path: Pa
 
     assert result.save_note == "Saved: Sign Café, a café"
     content = escalation.requests[0].messages[1].content
-    assert isinstance(content, list) and content[0].startswith("note_language=en\n")
+    assert isinstance(content, list) and content[-1].startswith("note_language=en\n")
 
 
 async def test_the_save_note_survives_a_retry_and_an_older_output_has_none(
@@ -618,3 +618,40 @@ async def test_a_reply_without_the_save_note_key_still_fails_on_broken_content(
 
     with pytest.raises(ExtractionOutputError, match="category"):
         await extractor(tmp_path, text).extract(None, POST, NO_MEDIA, note_language="en")
+
+
+# --- SAV-64 fix round 1: the video request reads the note language last ------------
+# Live check of 3 Dec on 422b5ee: with the profile language `tr`, the video model
+# wrote 2 of 4 notes on the no-text path in English. The text request ends with the
+# post text that carries the note language; the video request had it before the media.
+
+
+async def test_with_no_text_the_video_request_ends_with_the_note_language_after_the_media(
+    tmp_path: Path,
+) -> None:
+    escalation = FakeGenerator([structured_reply(football_goal(), model=ESCALATION_MODEL)])
+    media = await stored(tmp_path, MediaKind.VIDEO, "video.mp4")
+
+    await extractor(tmp_path, FakeGenerator([]), escalation).extract(
+        None, NO_TEXT, media, note_language="tr"
+    )
+
+    content = escalation.requests[0].messages[1].content
+    assert isinstance(content, list) and len(content) == 2
+    assert isinstance(content[0], Video)
+    assert content[1] == "note_language=tr\ncollection=(none)\ncaption=(none)\ntranscript=(none)"
+
+
+async def test_an_escalation_ends_with_the_same_post_text_the_text_request_sent(
+    tmp_path: Path,
+) -> None:
+    text = FakeGenerator([structured_reply(open_extraction("unknown", ()), describes_post=False)])
+    escalation = FakeGenerator([structured_reply(football_goal(), model=ESCALATION_MODEL)])
+    media = await stored(tmp_path, MediaKind.IMAGE, "image.jpg")
+
+    await extractor(tmp_path, text, escalation).extract(None, POST, media, note_language="tr")
+
+    [post_text] = text.requests[0].messages[1].content  # type: ignore[misc]
+    assert post_text.startswith("note_language=tr\n")  # type: ignore[union-attr]
+    assert escalation.requests[0].messages[1].content[-1] == post_text  # type: ignore[index]
+    assert isinstance(escalation.requests[0].messages[1].content[0], Image)  # type: ignore[index]

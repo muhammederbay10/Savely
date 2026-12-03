@@ -82,7 +82,7 @@ def video_reply(
 def asked_note_language(model: FakeGenerator) -> str:
     content = model.requests[0].messages[1].content
     assert isinstance(content, list)
-    return str(content[0]).split("\n", 1)[0].removeprefix("note_language=")
+    return str(content[-1]).split("\n", 1)[0].removeprefix("note_language=")
 
 
 async def runs_of(pipeline: Pipeline, item_id: object) -> dict[str, EnrichmentRun]:

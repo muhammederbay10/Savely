@@ -131,7 +131,8 @@ def media_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def post_text_part(body: dict[str, Any]) -> dict[str, Any]:
-    return dict(body["messages"][1]["content"][0])
+    (text,) = [part for part in body["messages"][1]["content"] if part["type"] == "text"]
+    return dict(text)
 
 
 EXPECTED_POST_TEXT = PIPELINE_PROMPTS.extraction_input.format(

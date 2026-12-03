@@ -9,8 +9,10 @@ never stored.
 
 **The video model** (`docs/ARCHITECTURE.md` §3.3, decision record 0023) watches
 the stored video or image itself, with the same text, and fills in the same
-schema. It is asked at most once, only when there is stored media, and only
-when the text isn't enough (`EscalationReason`):
+schema. The media goes first and the post text last, so the video request ends
+with the note language as the text request does (SAV-64 live check, 3 Dec). It
+is asked at most once, only when there is stored media, and only when the text
+isn't enough (`EscalationReason`):
 
 - `NO_TEXT`: the post has no caption and no transcript. The text model is
   skipped, because it would only read the collection hint the video model
@@ -361,7 +363,7 @@ class Extractor:
         seen = await self._ask(
             self._escalation_generator,
             self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
-            [input_text, await self._media_part(media)],
+            [await self._media_part(media), input_text],
             schema,
         )
         found = _names_entity(seen.extraction)
@@ -475,7 +477,8 @@ class Extractor:
             type_name: The built-in type, or `None` for a post without one.
             post: The text the model reads next to the media.
             media: What the model looks at, in order: the video or the image,
-                or frames of a video for a model that takes no video.
+                or frames of a video for a model that takes no video. They go
+                before the post text, as in `extract`.
             note_language: The language the post text asks the save note in,
                 as `extract` takes it; `None` asks it in `FALLBACK_LANGUAGE`.
 
@@ -490,7 +493,7 @@ class Extractor:
         reply = await self._ask(
             self._escalation_generator,
             self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
-            [self._input_text(post, note_language or FALLBACK_LANGUAGE), *media],
+            [*media, self._input_text(post, note_language or FALLBACK_LANGUAGE)],
             self._schema(type_name),
         )
         return reply.extraction, reply.model, reply.costs
