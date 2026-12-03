@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -37,6 +38,7 @@ from app.pipeline.vocabulary.normalize import (
     NEW_VALUE_OPTION,
     PRIVACY_QUESTION_KEY,
 )
+from app.types.base import Extraction
 
 TEST_PROMPTS = PipelinePrompts(
     version="test-prompts-1",
@@ -248,6 +250,18 @@ def structured_reply(
         model=model,
         cost_usd=cost_usd,
     )
+
+
+def _schema_fields(schema: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    return dict(schema["properties"]), list(schema["required"])
+
+
+def assert_type_schema_with_save_note(sent: Mapping[str, Any], schema: type[Extraction]) -> None:
+    """Check that the JSON schema sent is the type's, plus the save note added last."""
+    properties, required = _schema_fields(sent)
+    assert required.pop() == SAVE_NOTE_FIELD
+    del properties[SAVE_NOTE_FIELD]
+    assert (properties, required) == _schema_fields(schema.model_json_schema())
 
 
 def reply_without_save_note(

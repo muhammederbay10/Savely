@@ -6,12 +6,14 @@ from typing import Any
 import httpx
 import pytest
 
+from app.agent.replies.templates import FALLBACK_LANGUAGE
 from app.models.base import ChoiceQuestion
 from app.models.factory import open_http_client
 from app.models.fakes import FakeClassifier
 from app.pipeline.media.storage import LocalMediaStore
 from app.pipeline.prompts import PIPELINE_PROMPTS
 from app.pipeline.steps.classify import PostClassifier
+from app.pipeline.steps.extract import PostText
 from app.types.registry import CONTENT_TYPES
 from scripts.spikes.model_choices.budget import SpendCapExceededError, SpendLedger
 from scripts.spikes.video_models.cases import NONE_LABEL, VideoCase
@@ -31,6 +33,7 @@ from scripts.spikes.video_models.runner import (
     Step,
     build_generators,
     estimate_call_usd,
+    post_text,
     run_comparison,
     type_options,
 )
@@ -44,6 +47,7 @@ from scripts.spikes.video_models.settings import (
     CandidateModel,
     MediaInput,
 )
+from tests.pipeline.support import assert_type_schema_with_save_note
 from tests.spikes.video_support import (
     FRAME_BYTES,
     PLACE_ANSWER,
@@ -131,8 +135,22 @@ def post_text_part(body: dict[str, Any]) -> dict[str, Any]:
 
 
 EXPECTED_POST_TEXT = PIPELINE_PROMPTS.extraction_input.format(
-    collection="Food", caption=PRIVATE_CAPTION, transcript=PIPELINE_PROMPTS.missing_value
+    note_language=FALLBACK_LANGUAGE,
+    collection="Food",
+    caption=PRIVATE_CAPTION,
+    transcript=PIPELINE_PROMPTS.missing_value,
 )
+
+
+def test_post_text_asks_the_note_in_the_language_production_falls_back_to() -> None:
+    text = post_text(PostText(caption="synthetic caption", collection=None, transcript="words"))
+
+    assert text == PIPELINE_PROMPTS.extraction_input.format(
+        note_language=FALLBACK_LANGUAGE,
+        collection=PIPELINE_PROMPTS.missing_value,
+        caption="synthetic caption",
+        transcript="words",
+    )
 
 
 async def test_the_type_step_asks_productions_type_question_with_the_post_and_media(
@@ -192,7 +210,7 @@ async def test_the_extraction_step_is_productions_request_for_the_type_the_model
     }
     assert post_text_part(body) == {"type": "text", "text": EXPECTED_POST_TEXT}
     schema = body["response_format"]["json_schema"]["schema"]
-    assert schema == CONTENT_TYPES.extraction_schema(type_name).model_json_schema()
+    assert_type_schema_with_save_note(schema, CONTENT_TYPES.extraction_schema(type_name))
 
 
 async def test_the_label_never_reaches_a_request(tmp_path: Path) -> None:
