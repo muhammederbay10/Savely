@@ -74,7 +74,7 @@ async def test_escalation_generator_uses_its_own_model_and_timeout_without_a_pin
 
     await clients.escalation_generator.generate(QUESTION)
 
-    assert server.only_request.body["model"] == "google/gemini-2.5-flash"
+    assert server.only_request.body["model"] == "google/gemini-3.5-flash-lite"
     assert "provider" not in server.only_request.body
     assert server.only_request.timeout_seconds == 90.0
 
