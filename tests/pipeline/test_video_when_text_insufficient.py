@@ -23,7 +23,7 @@ from app.db.deletion import delete_user_data
 from app.db.models import EnrichmentRun, ItemStatus, SavedItem
 from app.models.base import EmbeddingResult, GenerationResult
 from app.models.errors import ModelCreditsError, ModelUnavailableError
-from app.models.fakes import FakeEmbedder
+from app.models.fakes import FakeEmbedder, FakeGenerator
 from app.pipeline.indexer import TYPE_CHECK, IndexOutcome, RetryLaterError
 from app.pipeline.media.tools import MediaProbe
 from app.pipeline.recovery.runs import Step
@@ -63,10 +63,26 @@ def scenery() -> dict[str, object]:
     return place_extraction(category="Nature Video", tags=("mountains", "lake"))
 
 
-def video_reply(document: dict[str, object], *, describes_post: bool = True) -> GenerationResult:
+FOOTBALL_NOTE = "Saved: a football match video, a goal"
+NATURE_NOTE = "Saved: a nature video of a lake in the mountains"
+
+
+def video_reply(
+    document: dict[str, object], *, note: str | None = None, describes_post: bool = True
+) -> GenerationResult:
     return structured_reply(
-        document, model=ESCALATION_MODEL, cost_usd=VIDEO_COST_USD, describes_post=describes_post
+        document,
+        save_note=note,
+        model=ESCALATION_MODEL,
+        cost_usd=VIDEO_COST_USD,
+        describes_post=describes_post,
     )
+
+
+def asked_note_language(model: FakeGenerator) -> str:
+    content = model.requests[0].messages[1].content
+    assert isinstance(content, list)
+    return str(content[0]).split("\n", 1)[0].removeprefix("note_language=")
 
 
 async def runs_of(pipeline: Pipeline, item_id: object) -> dict[str, EnrichmentRun]:
@@ -98,8 +114,8 @@ def type_questions(pipeline: Pipeline) -> int:
 async def test_a_football_reel_with_no_text_is_saved_as_what_the_video_shows(
     pipeline: Pipeline, caplog: pytest.LogCaptureFixture
 ) -> None:
-    pipeline.script(escalations=[video_reply(football_goal())])
-    user_id = await add_user(pipeline.sessions)
+    pipeline.script(escalations=[video_reply(football_goal(), note=FOOTBALL_NOTE)])
+    user_id = await add_user(pipeline.sessions, language="en")
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
     caplog.set_level(logging.INFO, logger="app.pipeline")
 
@@ -116,7 +132,9 @@ async def test_a_football_reel_with_no_text_is_saved_as_what_the_video_shows(
     assert runs["extract"].output["escalation_reason"] == "no_text"
     assert runs["extract"].output["kept_escalation"] is True
     assert runs["normalize"].output[TYPE_CHECK] is None
-    assert pipeline.messenger.sent[0][1] == "Saved as football match"
+    # The video model, answering alone, wrote the note in the user's language.
+    assert asked_note_language(pipeline.escalation_model) == "en"
+    assert pipeline.messenger.sent[0][1] == FOOTBALL_NOTE
     indexed = next(record for record in caplog.records if record.message == "saved_item_indexed")
     assert indexed.escalation_reason == "no_text"
     # The video model and the decisions (the type, then the vocabulary's); no text model.
@@ -129,7 +147,7 @@ async def test_a_nature_reel_typed_place_drops_the_type_and_is_found_by_its_cate
 ) -> None:
     pipeline.classifier.content_type = "place"
     pipeline.classifier.checked_type = NONE_OF_THESE
-    pipeline.script(escalations=[video_reply(scenery())])
+    pipeline.script(escalations=[video_reply(scenery(), note=NATURE_NOTE)])
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
 
@@ -145,7 +163,8 @@ async def test_a_nature_reel_typed_place_drops_the_type_and_is_found_by_its_cate
     assert type_questions(pipeline) == 2
     check = (await runs_of(pipeline, item_id))["normalize"].output[TYPE_CHECK]
     assert (check["kept"], check["choice"]) == (False, NONE_OF_THESE)
-    assert pipeline.messenger.sent[0][1] == "Saved as nature video"
+    # Dropping the type keeps the note the video model wrote.
+    assert pipeline.messenger.sent[0][1] == NATURE_NOTE
     retriever = build_retriever()
     async with pipeline.sessions() as session:
         by_category = await retriever.search(

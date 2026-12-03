@@ -120,6 +120,7 @@ async def test_out_of_credits_at_classify_fails_the_item_at_once_without_an_item
         raise credits_error("decide")
 
     pipeline.classifier.before_decide = run_out_of_credits
+    pipeline.script(transcripts=[transcript("synthetic speech")])
     user_id = await add_user(pipeline.sessions)
     event = capture_event(user_id, caption=PRIVATE_CAPTION)
     item_id = await add_item(pipeline.sessions, pipeline, event)
@@ -134,7 +135,9 @@ async def test_out_of_credits_at_classify_fails_the_item_at_once_without_an_item
     runs = await runs_of(pipeline, item_id)
     assert runs[Step.CLASSIFY].status == "failed"
     assert str(runs[Step.CLASSIFY].error).startswith("ModelCreditsError")
-    assert pipeline.primary_stt.calls == []
+    # Speech-to-text runs at the same time: kept if it finished first, else stopped
+    # (both orders are pinned in `test_concurrent_steps.py`). Nothing runs after.
+    assert len(pipeline.primary_stt.calls) <= 1
     assert pipeline.text_model.requests == []
     [logged] = error_records(caplog)
     assert logged.getMessage() == "saved_item_indexing_out_of_credits"
@@ -164,7 +167,8 @@ async def test_out_of_credits_from_openrouter_in_transcription_is_one_request_an
     item = await load(pipeline.sessions, item_id)
     assert (item.status, item.indexing_attempts) == (ItemStatus.FAILED, 1)
     runs = await runs_of(pipeline, item_id)
-    assert runs[Step.CLASSIFY].status == "done"
+    # Classify runs at the same time: kept if it finished first, else stopped.
+    assert Step.CLASSIFY not in runs or runs[Step.CLASSIFY].status == "done"
     assert runs[Step.TRANSCRIBE].status == "failed"
     assert str(runs[Step.TRANSCRIBE].error).startswith("ModelCreditsError")
     assert Step.EXTRACT not in runs

@@ -315,7 +315,7 @@ async def run_live_extraction(
     )
     error: BaseException | None = None
     try:
-        result = await extractor.extract(PLACE_TYPE, INVENTED_POST, NO_MEDIA)
+        result = await extractor.extract(PLACE_TYPE, INVENTED_POST, NO_MEDIA, note_language=None)
         assert_accepted(text_model.replies, result, values["TEXT_MODEL_PROVIDER_NAME"])
     except BaseException as raised:
         error = raised

@@ -34,11 +34,21 @@ stored. A reply that breaks the schema fails the step, as the text model's
 does. A reel shared by DM has no stored media, so it is never escalated
 (`NO_MEDIA`); its unnamed mentions are kept.
 
+**The save note** (decision record 0021). The same call also writes the line
+the user gets after the save ("Saved: White Pizza, a pizza place in Maslak"),
+in the user's language, from the facts it extracted: one extra field next to
+the type's schema, so no other model call is made. The note is kept apart from
+the extraction, so it never becomes one of the item's searchable values. The
+note of the reply whose document is kept is used, also when the video model
+answered alone (`NO_TEXT`). A note the model left out is `None`; the confirm
+step then sends a short English note and says why.
+
 A reply that doesn't follow the schema is an error, and the job is tried again.
 Its content is never quoted in the error.
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
@@ -46,6 +56,7 @@ from typing import Final, Self
 
 from pydantic import Field, ValidationError, create_model
 
+from app.agent.replies.templates import FALLBACK_LANGUAGE
 from app.models.base import (
     ContentPart,
     GenerationRequest,
@@ -66,11 +77,16 @@ from app.types.registry import ContentTypeRegistry
 logger = logging.getLogger(__name__)
 
 _SCHEMA_NAME: Final = "saved_post_extraction"
-_SECTION_BREAK: Final = "\n\n"
+# The field the model writes the save note in, next to the type's schema
+# (`_with_reply_fields` declares it by this name).
+SAVE_NOTE_FIELD: Final = "save_note"
 # The answer next to the type's schema: does what the model was given show
-# what the post is about? It is asked, never stored (`_with_describes_post`
+# what the post is about? It is asked, never stored (`_with_reply_fields`
 # declares it by this name).
 DESCRIBES_POST_FIELD: Final = "describes_post"
+# What the model writes next to the type's schema; never part of the document.
+_REPLY_FIELDS: Final = frozenset({SAVE_NOTE_FIELD, DESCRIBES_POST_FIELD})
+_SECTION_BREAK: Final = "\n\n"
 
 
 class Escalation(StrEnum):
@@ -112,6 +128,11 @@ class ExtractionResult:
         costs: The charges of the text and escalation calls.
         escalation_reason: Why the text wasn't enough; `None` when it was.
         kept_escalation: Whether the document is the video model's usable answer.
+        save_note: The line for the user saying what was saved, from the reply
+            whose document is kept; `None` when the model wrote none, or the
+            step finished before save notes existed.
+        note_language: The user's language the note was asked in; `None` when
+            it was unknown and the note was asked in `FALLBACK_LANGUAGE`.
     """
 
     document: dict[str, object]
@@ -121,6 +142,8 @@ class ExtractionResult:
     costs: CallCosts
     escalation_reason: EscalationReason | None
     kept_escalation: bool
+    save_note: str | None
+    note_language: str | None
 
     @property
     def described_without_entity(self) -> bool:
@@ -149,6 +172,8 @@ class ExtractionResult:
             "prompts_version": prompts_version,
             "escalation_reason": self.escalation_reason,
             "kept_escalation": self.kept_escalation,
+            SAVE_NOTE_FIELD: self.save_note,
+            "note_language": self.note_language,
         }
 
     @classmethod
@@ -170,18 +195,22 @@ class ExtractionResult:
         document = output.get("document")
         if not isinstance(document, dict):
             raise ValueError("the extract step's output has no document")
-        text_model = output.get("text_model")
-        escalation_model = output.get("escalation_model")
-        reason = output.get("escalation_reason")
+        reason = _optional_text(output.get("escalation_reason"))
         return cls(
             document=document,
             escalation=Escalation(str(output.get("escalation"))),
-            text_model=text_model if isinstance(text_model, str) else None,
-            escalation_model=escalation_model if isinstance(escalation_model, str) else None,
+            text_model=_optional_text(output.get("text_model")),
+            escalation_model=_optional_text(output.get("escalation_model")),
             costs=CallCosts.from_output(output.get("costs")),
-            escalation_reason=EscalationReason(reason) if isinstance(reason, str) else None,
+            escalation_reason=None if reason is None else EscalationReason(reason),
             kept_escalation=output.get("kept_escalation") is True,
+            save_note=_optional_text(output.get(SAVE_NOTE_FIELD)),
+            note_language=_optional_text(output.get("note_language")),
         )
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 @dataclass(frozen=True)
@@ -194,8 +223,13 @@ class _Reply:
     costs: CallCosts
 
     def document(self) -> dict[str, object]:
-        """Return the extraction as JSON, without the `describes_post` answer."""
-        return self.extraction.model_dump(mode="json", exclude={DESCRIBES_POST_FIELD})
+        """Return the extraction as JSON, without the save note and `describes_post`."""
+        return self.extraction.model_dump(mode="json", exclude=set(_REPLY_FIELDS))
+
+    def save_note(self) -> str | None:
+        """Return the save note the model wrote, or `None` when it wrote none."""
+        note = getattr(self.extraction, SAVE_NOTE_FIELD)
+        return note if isinstance(note, str) else None
 
 
 @dataclass(frozen=True)
@@ -247,37 +281,56 @@ class Extractor:
         self._max_output_tokens = max_output_tokens
 
     async def extract(
-        self, type_name: str | None, post: PostText, media: StoredMedia
+        self,
+        type_name: str | None,
+        post: PostText,
+        media: StoredMedia,
+        *,
+        note_language: str | None,
     ) -> ExtractionResult:
-        """Extract an item's open category, tags, summary and type fields.
+        """Extract an item's open category, tags, summary and type fields, and its save note.
 
         Args:
             type_name: The built-in type, or `None` for an item without one.
             post: The text to read.
             media: What the fetch step kept, for the video model.
+            note_language: The user's language from their profile, which the
+                save note is written in; `None` while unknown, and then the
+                note is asked in `FALLBACK_LANGUAGE`.
 
         Returns:
-            The checked extraction, and whether and why the video model ran.
+            The checked extraction, its save note, and whether and why the
+            video model ran.
 
         Raises:
             ModelError: If a model call failed, or its reply didn't follow the schema.
             MediaNotFoundError: If the stored media for an escalation is gone.
         """
-        schema = _with_describes_post(
-            self._registry.extraction_schema(type_name), self._prompts.describes_post_field
-        )
-        input_text = self._input_text(post)
+        schema = self._schema(type_name)
+        input_text = self._input_text(post, note_language or FALLBACK_LANGUAGE)
         has_media = media.kind is not None and media.media_key is not None
         if has_media and post.caption is None and post.transcript is None:
             return await self._escalate(
-                type_name, schema, input_text, media, EscalationReason.NO_TEXT, text=None
+                type_name,
+                schema,
+                input_text,
+                media,
+                EscalationReason.NO_TEXT,
+                text=None,
+                note_language=note_language,
             )
         text = await self._ask(
             self._text_generator, self._prompts.extraction_system, [input_text], schema
         )
         reason = _escalation_reason(self._registry, type_name, text)
         if reason is None:
-            return _result(text, Escalation.NOT_NEEDED, text_model=text.model, costs=text.costs)
+            return _result(
+                text,
+                Escalation.NOT_NEEDED,
+                text_model=text.model,
+                costs=text.costs,
+                note_language=note_language,
+            )
         if not has_media:
             logger.info(
                 "extraction_escalation_without_media", extra={"type": type_name, "reason": reason}
@@ -287,9 +340,12 @@ class Extractor:
                 Escalation.NO_MEDIA,
                 text_model=text.model,
                 costs=text.costs,
+                note_language=note_language,
                 reason=reason,
             )
-        return await self._escalate(type_name, schema, input_text, media, reason, text=text)
+        return await self._escalate(
+            type_name, schema, input_text, media, reason, text=text, note_language=note_language
+        )
 
     async def _escalate(
         self,
@@ -300,6 +356,7 @@ class Extractor:
         reason: EscalationReason,
         *,
         text: _Reply | None,
+        note_language: str | None,
     ) -> ExtractionResult:
         seen = await self._ask(
             self._escalation_generator,
@@ -324,14 +381,23 @@ class Extractor:
             Escalation.FOUND if found else Escalation.NOT_FOUND,
             text_model=None if text is None else text.model,
             costs=costs,
+            note_language=note_language,
             reason=reason,
             escalation_model=seen.model,
             kept_escalation=kept,
         )
 
-    def _input_text(self, post: PostText) -> str:
+    def _schema(self, type_name: str | None) -> type[Extraction]:
+        return _with_reply_fields(
+            self._registry.extraction_schema(type_name),
+            self._prompts.save_note_description,
+            self._prompts.describes_post_field,
+        )
+
+    def _input_text(self, post: PostText, note_language: str) -> str:
         missing = self._prompts.missing_value
         return self._prompts.extraction_input.format(
+            note_language=note_language,
             collection=post.collection or missing,
             caption=post.caption or missing,
             transcript=post.transcript or missing,
@@ -371,7 +437,7 @@ class Extractor:
                 model=result.model,
             )
         try:
-            extraction = schema.model_validate(result.structured)
+            extraction = schema.model_validate(_with_absent_note_as_null(result.structured))
         except ValidationError as error:
             locations = ", ".join(".".join(map(str, issue["loc"])) for issue in error.errors())
             raise ExtractionOutputError(
@@ -387,6 +453,48 @@ class Extractor:
             costs=CallCosts().add(result.cost_usd),
         )
 
+    async def ask_escalation_model(
+        self,
+        type_name: str | None,
+        post: PostText,
+        media: list[Video | Image],
+        *,
+        note_language: str | None,
+    ) -> tuple[Extraction, str, CallCosts]:
+        """Send only the escalation request, for any type, with the media given.
+
+        This is the request `extract` sends to the video model, word for word:
+        the same wording, the type's schema with the save note and the
+        `describes_post` answer, and the same settings. Unlike `extract`, it
+        always asks, for every type, and takes the media directly, so the
+        video-model comparison (`scripts/spikes/video_models`, SAV-61) can send
+        any post. The live pipeline doesn't call it; a test keeps its request
+        equal to `extract`'s.
+
+        Args:
+            type_name: The built-in type, or `None` for a post without one.
+            post: The text the model reads next to the media.
+            media: What the model looks at, in order: the video or the image,
+                or frames of a video for a model that takes no video.
+            note_language: The language the post text asks the save note in,
+                as `extract` takes it; `None` asks it in `FALLBACK_LANGUAGE`.
+
+        Returns:
+            The checked extraction with its `save_note` and `describes_post`
+            fields, the model that answered, and the call's charge.
+
+        Raises:
+            ModelError: If the call failed, or its reply didn't follow the schema.
+            UnknownContentTypeError: If `type_name` is not a registered type.
+        """
+        reply = await self._ask(
+            self._escalation_generator,
+            self._prompts.extraction_system + _SECTION_BREAK + self._prompts.escalation_system,
+            [self._input_text(post, note_language or FALLBACK_LANGUAGE), *media],
+            self._schema(type_name),
+        )
+        return reply.extraction, reply.model, reply.costs
+
 
 def _result(
     reply: _Reply,
@@ -394,10 +502,12 @@ def _result(
     *,
     text_model: str | None,
     costs: CallCosts,
+    note_language: str | None,
     reason: EscalationReason | None = None,
     escalation_model: str | None = None,
     kept_escalation: bool = False,
 ) -> ExtractionResult:
+    """Split the kept reply into the type's extraction and its save note."""
     return ExtractionResult(
         document=reply.document(),
         escalation=escalation,
@@ -406,17 +516,38 @@ def _result(
         costs=costs,
         escalation_reason=reason,
         kept_escalation=kept_escalation,
+        save_note=reply.save_note(),
+        note_language=note_language,
     )
 
 
+def _with_absent_note_as_null(structured: Mapping[str, object]) -> Mapping[str, object]:
+    """Read a reply that left the save note out as one whose note is null.
+
+    The schema sent to the provider still requires the key. A reply without it
+    keeps its extraction, and the confirm step sends the English fallback;
+    anything else wrong in the reply, a missing `describes_post` included,
+    still fails validation.
+    """
+    if SAVE_NOTE_FIELD in structured:
+        return structured
+    return {**structured, SAVE_NOTE_FIELD: None}
+
+
 @cache
-def _with_describes_post(schema: type[Extraction], description: str) -> type[Extraction]:
-    """Return the type's schema with the `describes_post` answer added, so one call gives both."""
+def _with_reply_fields(
+    schema: type[Extraction], save_note_description: str, describes_post_description: str
+) -> type[Extraction]:
+    """Return the type's schema with the save note and `describes_post`, so one call gives all.
+
+    The note may be null, so a reply without one still keeps its extraction.
+    """
     return create_model(
         schema.__name__,
         __base__=schema,
         __module__=schema.__module__,
-        describes_post=(bool, Field(description=description)),
+        save_note=(str | None, Field(description=save_note_description)),
+        describes_post=(bool, Field(description=describes_post_description)),
     )
 
 

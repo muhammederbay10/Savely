@@ -26,6 +26,8 @@ def test_the_test_prompts_are_valid() -> None:
         ("vocabulary_input", "{field} {wording} {"),
         ("extraction_system", "a {placeholder} in a fixed text"),
         ("vocabulary_input", "{0} {wording} {field}"),
+        ("extraction_input", "collection={collection} caption={caption} transcript={transcript}"),
+        ("save_note_description", " "),
         ("type_check_input", "caption={caption} collection={collection} summary={summary}"),
         ("describes_post_field", "a {placeholder} in a fixed text"),
     ],
@@ -44,7 +46,7 @@ def test_post_text_with_braces_is_only_ever_a_value() -> None:
 
 
 def test_the_approved_prompts_are_valid_and_versioned() -> None:
-    assert PIPELINE_PROMPTS.version == "2026-12-02.1"
+    assert PIPELINE_PROMPTS.version == "2026-12-03.2"
 
 
 def test_the_privacy_gate_asks_the_question_from_the_architecture_word_for_word() -> None:
@@ -55,3 +57,11 @@ def test_the_match_question_names_the_field_and_carries_no_wording() -> None:
     question = PIPELINE_PROMPTS.vocabulary_match_question.format(field="cuisine")
 
     assert question.startswith("A saved post's cuisine is written as the wording below.")
+
+
+def test_the_extraction_input_names_the_language_the_save_note_is_written_in() -> None:
+    text = PIPELINE_PROMPTS.extraction_input.format(
+        note_language="ar", collection="(none)", caption="(none)", transcript="(none)"
+    )
+
+    assert text.startswith("Note language: ar\n")

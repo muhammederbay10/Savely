@@ -13,9 +13,14 @@ A link the platform refuses, a file that is too large and a file that is not
 video or image media make the media *unavailable*: the item is still indexed
 from its text. A timeout, a rate limit or a server error is raised instead, so
 the job is tried again while the link may still work.
+
+**Timing** (SAV-40). Each part of a fetch logs `indexing_phase_timed`:
+`download`, `probe`, `video_copy`, `still` and `store` (once per stored file),
+with `duration_ms` and `outcome`, and never the link.
 """
 
 import asyncio
+import logging
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -26,9 +31,13 @@ from typing import Final, Self
 
 import httpx
 
+from app.logging_config import timed
 from app.pipeline.media.storage import MediaStore
 from app.pipeline.media.tools import MediaToolError, MediaTools, MediaToolStartError
 
+logger = logging.getLogger(__name__)
+
+PHASE_TIMED_EVENT: Final = "indexing_phase_timed"
 _HTTPS: Final = "https"
 _VIDEO_CONTENT_TYPE_PREFIX: Final = "video/"
 _IMAGE_CONTENT_TYPE_PREFIX: Final = "image/"
@@ -203,7 +212,10 @@ class MediaFetcher:
             return StoredMedia.unavailable(UnavailableReason.NOT_HTTPS)
         with tempfile.TemporaryDirectory() as folder:
             original = Path(folder) / _ORIGINAL_FILE_NAME
-            download = await self._download(media_url, original)
+            with timed(logger, PHASE_TIMED_EVENT, phase="download") as timer:
+                download = await self._download(media_url, original)
+                if isinstance(download, UnavailableReason):
+                    timer.outcome = download
             if isinstance(download, UnavailableReason):
                 return StoredMedia.unavailable(download)
             return await self._keep_copies(user_id, saved_item_id, original, download)
@@ -239,7 +251,8 @@ class MediaFetcher:
         self, user_id: uuid.UUID, saved_item_id: uuid.UUID, original: Path, kind: MediaKind
     ) -> StoredMedia:
         try:
-            probe = await self._tools.probe(original)
+            with timed(logger, PHASE_TIMED_EVENT, phase="probe"):
+                probe = await self._tools.probe(original)
         except MediaToolStartError:
             raise
         except MediaToolError:
@@ -249,13 +262,16 @@ class MediaFetcher:
         folder = original.parent
         if kind is MediaKind.IMAGE:
             image = folder / _STORED_IMAGE_NAME
-            await self._tools.make_still(original, image, self._stored_height)
+            with timed(logger, PHASE_TIMED_EVENT, phase="still"):
+                await self._tools.make_still(original, image, self._stored_height)
             image_key = await self._store_file(user_id, saved_item_id, image)
             return StoredMedia(kind=kind, media_key=image_key, still_key=image_key)
         video = folder / _STORED_VIDEO_NAME
         still = folder / _STORED_STILL_NAME
-        await self._tools.make_video_copy(original, video, self._stored_height)
-        await self._tools.make_still(original, still, self._stored_height)
+        with timed(logger, PHASE_TIMED_EVENT, phase="video_copy"):
+            await self._tools.make_video_copy(original, video, self._stored_height)
+        with timed(logger, PHASE_TIMED_EVENT, phase="still"):
+            await self._tools.make_still(original, still, self._stored_height)
         return StoredMedia(
             kind=kind,
             media_key=await self._store_file(user_id, saved_item_id, video),
@@ -265,8 +281,9 @@ class MediaFetcher:
         )
 
     async def _store_file(self, user_id: uuid.UUID, saved_item_id: uuid.UUID, path: Path) -> str:
-        data = await asyncio.to_thread(path.read_bytes)
-        return await self._store.put(user_id, saved_item_id, path.name, data)
+        with timed(logger, PHASE_TIMED_EVENT, phase="store", file=path.name):
+            data = await asyncio.to_thread(path.read_bytes)
+            return await self._store.put(user_id, saved_item_id, path.name, data)
 
 
 def _refusal(response: httpx.Response) -> UnavailableReason | None:

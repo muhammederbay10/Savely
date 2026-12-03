@@ -24,6 +24,7 @@ REQUIRED_VARIABLES = {
     "VOCAB_MAX_VALUE_LENGTH": "40",
     "VOCAB_PHONE_MIN_DIGITS": "7",
     "VOCAB_MATCH_CANDIDATES": "5",
+    "VOCAB_NORMALIZE_CONCURRENCY": "4",
     "INDEXING_CONCURRENCY": "10",
     "INDEXING_MAX_TRIES": "5",
     "INDEXING_RETRY_DELAY_SECONDS": "30",
@@ -76,6 +77,7 @@ def test_every_pipeline_setting_is_required(
         ("CLASSIFY_IS_LIST_MIN_PROBABILITY", "nan"),
         ("TRANSCRIPT_MIN_SPEECH_CHARACTERS", "0"),
         ("INDEXING_MAX_TRIES", "0"),
+        ("VOCAB_NORMALIZE_CONCURRENCY", "0"),
     ],
 )
 def test_out_of_range_pipeline_settings_are_rejected(

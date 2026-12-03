@@ -25,16 +25,23 @@ Every job has an id made from what it works on. arq refuses a second job with
 an id it still knows, which is how a webhook that Meta delivers twice ends up
 as one job. arq knows an id while the job is queued or running, and afterwards
 for as long as the worker keeps the job's result.
+
+**Queue wait** (SAV-40). `queue_waits` reads from arq's job context how long
+a run waited: since it was due, and since the job was first queued. The
+workers log both when a run starts.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+from datetime import UTC, datetime
+from typing import Any, Final, Protocol
 from uuid import UUID
 
 from arq.connections import ArqRedis
 from arq.constants import default_queue_name, job_key_prefix, result_key_prefix, retry_key_prefix
 from arq.jobs import Job, JobStatus
 from redis.asyncio import ConnectionPool
+
+from app.logging_config import milliseconds_since
 
 # A job's keyword arguments are JSON-compatible values of any shape. arq takes
 # them next to its own typed options, so they cannot be typed more narrowly than `Any`.
@@ -69,6 +76,37 @@ def queue_of(job_name: str) -> str:
         return _QUEUE_OF_JOB[job_name]
     except KeyError as error:
         raise ValueError(f"no queue is set for job {job_name!r}") from error
+
+
+# arq's job-context keys: when the job was first queued, and when this run was
+# due, as its score in the queue (milliseconds since the epoch).
+_ENQUEUE_TIME: Final = "enqueue_time"
+_SCORE: Final = "score"
+_MILLISECONDS_PER_SECOND: Final = 1000
+
+
+def queue_waits(job_context: Mapping[str, Any], now: datetime | None = None) -> dict[str, float]:
+    """Return how long a job's run waited in the queue, for its start log line.
+
+    Args:
+        job_context: arq's job context.
+        now: When the run started; the current time when `None`.
+
+    Returns:
+        `queue_wait_ms`, since the run was due (after a retry, since its delay
+        ended), and `since_queued_ms`, since the job was first queued, which
+        includes earlier runs and their delays. A value arq did not give is left out.
+    """
+    started = now or datetime.now(UTC)
+    waits: dict[str, float] = {}
+    score = job_context.get(_SCORE)
+    if isinstance(score, int | float):
+        due = datetime.fromtimestamp(score / _MILLISECONDS_PER_SECOND, tz=UTC)
+        waits["queue_wait_ms"] = milliseconds_since(due, started)
+    enqueued = job_context.get(_ENQUEUE_TIME)
+    if isinstance(enqueued, datetime):
+        waits["since_queued_ms"] = milliseconds_since(enqueued, started)
+    return waits
 
 
 # What arq keeps under a job id once the job is queued, retried or finished.

@@ -18,7 +18,7 @@ from typing import Final
 # The placeholders each template must contain, exactly. Fields not listed take none.
 _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     "classify_input": frozenset({"caption", "collection"}),
-    "extraction_input": frozenset({"caption", "collection", "transcript"}),
+    "extraction_input": frozenset({"caption", "collection", "note_language", "transcript"}),
     "type_check_input": frozenset({"caption", "collection", "summary", "category", "tags"}),
     "vocabulary_match_question": frozenset({"field"}),
     "vocabulary_input": frozenset({"field", "wording"}),
@@ -39,8 +39,11 @@ class PipelinePrompts:
             type again after the video model described the post: `{caption}`,
             `{collection}`, and the video model's `{summary}`, `{category}` and `{tags}`.
         extraction_system: Text model: the rules of extraction.
-        extraction_input: The post as the text model reads it; `{collection}`,
+        extraction_input: The post as the text model reads it; `{note_language}`
+            (the language tag the save note is written in), `{collection}`,
             `{caption}` and `{transcript}`.
+        save_note_description: Text model: the schema description of the save
+            note, the line the user gets after a save (decision record 0021).
         escalation_system: Video model: what to add to the rules of extraction
             when it watches the media itself.
         describes_post_field: Both models: what the `describes_post` answer
@@ -64,6 +67,7 @@ class PipelinePrompts:
     type_check_input: str
     extraction_system: str
     extraction_input: str
+    save_note_description: str
     escalation_system: str
     describes_post_field: str
     missing_value: str
@@ -105,13 +109,17 @@ def _placeholders(field_name: str, text: str) -> frozenset[str]:
     return frozenset(names)
 
 
-# Approved by Muhammed on SAV-14 on 18 Nov 2026 (P1 and P2). The privacy-gate
-# question is the one in docs/ARCHITECTURE.md §3.4, word for word. Change the
-# version with any change to the wording, and score the change on the eval set.
-# SAV-64 (2 Dec 2026) added the type check, the describes-post answer and the
-# video model's describing rule, from the owner-approved design.
+# Approved by Muhammed on SAV-14 on 18 Nov 2026 (P1 and P2). The save note
+# (extraction's last rules, `{note_language}` and `save_note_description`) follows
+# his decisions on SAV-45 of 27 Nov and 1 Dec 2026 and is checked in its live
+# check. SAV-64 (2 Dec 2026) added the type check, the describes-post answer and
+# the video model's describing rule, from the owner-approved design (decision
+# record 0023); `2026-12-03.2` is the two wordings merged, unchanged. The
+# privacy-gate question is the one in docs/ARCHITECTURE.md §3.4, word for word.
+# Change the version with any change to the wording, and score the change on the
+# eval set.
 PIPELINE_PROMPTS: Final = PipelinePrompts(
-    version="2026-12-02.1",
+    version="2026-12-03.2",
     classify_type_question=(
         "What kind of saved post is this? Look at the video or image and read the caption. "
         "Pick the kind that fits, or 'none of these' if no kind fits well. "
@@ -133,9 +141,26 @@ PIPELINE_PROMPTS: Final = PipelinePrompts(
         "names, places or facts. Copy names and titles exactly as the post gives them. Write "
         "the summary in the post's language. Write the category, tags and every other open "
         "value in English, lower case, in a few plain words. Use null or an empty list when "
-        "the post doesn't say."
+        "the post doesn't say.\n\n"
+        "Also write save_note, the one short line the user gets after saving the post, in the "
+        "language of the note language tag, whatever the post's language. It tells them what "
+        "they saved, from the post's own facts: its name, if the post gives one; what it is, "
+        "in a few plain words ('a pizza place', 'a horror movie', 'a study tip'); and where it "
+        "is, only if the post says. For example 'Saved: White Pizza, a pizza place in Maslak', "
+        "'Saved: Inception, a sci-fi movie' or 'Saved: a tip on spaced repetition'. For a list "
+        "post, say what the list is ('Saved: 5 cafés in Kadıköy'). Leave out what the post "
+        "doesn't say, and never guess a location. Never mention a collection, Instagram or the "
+        "user. Keep it under 15 words, with no line breaks."
     ),
-    extraction_input="Collection: {collection}\nCaption: {caption}\nTranscript: {transcript}",
+    extraction_input=(
+        "Note language: {note_language}\nCollection: {collection}\nCaption: {caption}\n"
+        "Transcript: {transcript}"
+    ),
+    save_note_description=(
+        "The one short line the user gets after saving the post, in the note language: what "
+        "they saved, e.g. 'Saved: White Pizza, a pizza place in Maslak'. Null if you can't "
+        "write one."
+    ),
     escalation_system=(
         "The caption and speech were not enough. Look at the media itself, including text on "
         "screen, signs, logos and recognisable scenes. Only name what you can actually see or "

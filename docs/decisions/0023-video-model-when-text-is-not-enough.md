@@ -3,7 +3,7 @@
 - Status: proposed with SAV-64; it takes effect when SAV-64's pull request is merged. The design is Muhammed's decision of 1 Dec 2026, with his two answers of 2 Dec 2026 on SAV-64 (no-text posts go straight to the video model; the type check only keeps a type or drops it to none).
 - Date: 2026-12-02
 - Ticket: SAV-64
-- Number: 0021 and 0022 are proposed by other open branches (SAV-45, SAV-65, SAV-61), so this record takes 0023.
+- Number: 0021 (SAV-45) and the two 0022 records (SAV-65, SAV-61) were taken when this one was written, so it is 0023.
 - Supersedes in part: record 0012 point 18 (when the escalation runs and when its answer is used), and record 0017's update of 1 Dec 2026, point 4 (when the escalation runs) and its third alternative, which this record implements. Record 0006's line "the escalation applies when the type has a resolver and `entities` is empty" now covers only one of three reasons.
 
 ## Context
@@ -64,5 +64,5 @@ These numbers come from fake models with fixed delays (text 1.0 s, video 6.0 s, 
 - The three reels of 2 Dec are expected to come back as something like "nature video" and "football match" rather than "unknown" or "empty post", with the nature reels no longer typed `place`. Only the live check on the real models can confirm it.
 - The escalation rate goes up for posts with little or no text, and so does the cost per such item: the video model is the most expensive call (record 0008). Posts whose text describes them cost the same as before. The logs' `escalation_reason` shows why each call was made.
 - A text model that answers `describes_post=false` too often would send descriptive posts to the video model; evals and the logs' reasons measure this.
-- **For integration:** SAV-45 (proposed record 0021) adds a model-written `save_note` to the same reply, by the same technique (one extra field next to the type's schema). The two fields belong in one reply schema, and the note must come from the reply whose document is kept, including the video-only `no_text` path; dropping the type keeps the note, which is not part of the document. SAV-65 (proposed record 0021) changes the indexer's step concurrency; the type check must stay after the extraction is recorded.
-- The prompts version is `2026-12-02.1`.
+- **Merged with SAV-45, SAV-61 and SAV-65** (main `0b2c27f`, 3 Dec 2026). One reply schema holds the type's fields, the save note (record 0021) and `describes_post`. Every path asks the note in the user's language, the direct video call included, and the note comes from the reply whose document is kept, as record 0021 already says for the escalation: with no text, the video model writes it; after an unusable video answer, the text model's note stays. Dropping the type keeps the note, which is not part of the document. `ask_escalation_model` (the SAV-61 spike's request) sends the same schema, so it asks for `describes_post` too. The type check stays at the start of normalize, after classify and speech-to-text run at the same time (record 0022, concurrent steps) and EXTRACT is recorded. `ESCALATION_MODEL` is the one SAV-61 chose (record 0022, video model); this record doesn't change it.
+- The prompts version is `2026-12-03.2`: SAV-45's and this record's wording merged, each unchanged.

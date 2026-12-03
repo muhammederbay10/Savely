@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -31,12 +32,13 @@ from app.models.base import (
 from app.pipeline.media.tools import MediaProbe, MediaTools
 from app.pipeline.prompts import PipelinePrompts
 from app.pipeline.steps.classify import IS_LIST_QUESTION_KEY, NONE_OF_THESE, TYPE_QUESTION_KEY
-from app.pipeline.steps.extract import DESCRIBES_POST_FIELD
+from app.pipeline.steps.extract import DESCRIBES_POST_FIELD, SAVE_NOTE_FIELD
 from app.pipeline.vocabulary.normalize import (
     MATCH_QUESTION_KEY,
     NEW_VALUE_OPTION,
     PRIVACY_QUESTION_KEY,
 )
+from app.types.base import Extraction
 
 TEST_PROMPTS = PipelinePrompts(
     version="test-prompts-1",
@@ -49,7 +51,11 @@ TEST_PROMPTS = PipelinePrompts(
         "summary={summary}\ncategory={category}\ntags={tags}"
     ),
     extraction_system="test: extract",
-    extraction_input="collection={collection}\ncaption={caption}\ntranscript={transcript}",
+    extraction_input=(
+        "note_language={note_language}\ncollection={collection}\ncaption={caption}\n"
+        "transcript={transcript}"
+    ),
+    save_note_description="test: the save note",
     escalation_system="test: watch the media",
     describes_post_field="test: does it say what the post is?",
     missing_value="(none)",
@@ -67,6 +73,8 @@ FALLBACK_STT_MODEL = "fake/gpt-transcribe"
 MEDIA_URL = (
     "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=18000000000000901&signature=FAKE"
 )
+# What the fake text model writes as the save note, unless a test says otherwise.
+SAVE_NOTE = "Saved: Synthetic Place, a synthetic café"
 SHARED_AT = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
 VIDEO_BYTES = b"synthetic original video"
 # Longer than any deadline a test sets: a stalled model call never finishes by itself.
@@ -240,14 +248,48 @@ class MediaServer:
 def structured_reply(
     document: Mapping[str, object],
     *,
+    save_note: str | None = SAVE_NOTE,
     model: str = TEXT_MODEL,
     cost_usd: float | None = 0.0002,
     describes_post: bool = True,
 ) -> GenerationResult:
-    """An extraction reply: the document, and the model's `describes_post` answer next to it."""
+    """An extraction reply: the type's document, with the save note and `describes_post`."""
     return GenerationResult(
         text="",
-        structured={**document, DESCRIBES_POST_FIELD: describes_post},
+        structured={**document, SAVE_NOTE_FIELD: save_note, DESCRIBES_POST_FIELD: describes_post},
+        tool_calls=(),
+        finish_reason="stop",
+        model=model,
+        cost_usd=cost_usd,
+    )
+
+
+def _schema_fields(schema: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    return dict(schema["properties"]), list(schema["required"])
+
+
+def assert_type_schema_with_reply_fields(sent: Mapping[str, Any], schema: type[Extraction]) -> None:
+    """Check that the JSON schema sent is the type's, then the save note and `describes_post`."""
+    properties, required = _schema_fields(sent)
+    reply_fields = [SAVE_NOTE_FIELD, DESCRIBES_POST_FIELD]
+    assert required[-len(reply_fields) :] == reply_fields
+    for name in reply_fields:
+        del properties[name]
+    assert (properties, required[: -len(reply_fields)]) == _schema_fields(
+        schema.model_json_schema()
+    )
+
+
+def reply_without_save_note(
+    document: Mapping[str, object], *, model: str = TEXT_MODEL, cost_usd: float | None = 0.0002
+) -> GenerationResult:
+    """An extraction reply whose JSON leaves the `save_note` key out altogether.
+
+    It still answers `describes_post` (true), which every reply must.
+    """
+    return GenerationResult(
+        text="",
+        structured={**document, DESCRIBES_POST_FIELD: True},
         tool_calls=(),
         finish_reason="stop",
         model=model,
@@ -365,6 +407,7 @@ def pipeline_settings(**overrides: object) -> PipelineSettings:
         "vocab_max_value_length": 40,
         "vocab_phone_min_digits": 7,
         "vocab_match_candidates": 3,
+        "vocab_normalize_concurrency": 4,
         "indexing_concurrency": 1,
         "indexing_max_tries": 3,
         "indexing_retry_delay_seconds": 0.01,

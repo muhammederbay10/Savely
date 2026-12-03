@@ -41,7 +41,7 @@ def test_model_settings_are_read_from_environment_variables(
     assert settings.text_model == "deepseek/deepseek-v4.1-flash"
     assert settings.text_model_provider == "coreweave/fp8"
     assert settings.text_model_provider_name == "CoreWeave"
-    assert settings.escalation_model == "google/gemini-2.5-flash"
+    assert settings.escalation_model == "google/gemini-3.5-flash-lite"
     assert settings.transcription_model == "microsoft/mai-transcribe-2"
     assert settings.transcription_response_format == "verbose_json"
     assert settings.transcription_fallback_model == "openai/gpt-transcribe"
@@ -141,3 +141,5 @@ def test_env_example_lists_every_model_variable_with_a_loadable_value(
 
     assert settings.openrouter_api_key.get_secret_value() == "change-me"
     assert settings.embedding_dimension == 1024
+    # Muhammed's choice after the SAV-61 comparison (decision record 0022).
+    assert settings.escalation_model == "google/gemini-3.5-flash-lite"

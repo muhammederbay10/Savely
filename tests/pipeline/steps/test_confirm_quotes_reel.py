@@ -42,8 +42,8 @@ def replied_to(bodies: list[object]) -> list[str | None]:
 async def confirm(confirmer: SaveConfirmer, source_message_id: str | None) -> Confirmation:
     return await confirmer.confirm(
         recipient_id=RECIPIENT_ID,
-        language="en",
-        category="car review",
+        note="Saved: a synthetic car review",
+        note_language="en",
         collection=None,
         source_message_id=source_message_id,
         last_user_message_at=NOW,

@@ -1,9 +1,11 @@
-"""Indexes one saved item: runs the steps in order, keeps each result, and resumes after a failure.
+"""Indexes one saved item: runs the steps, keeps each result, and resumes after a failure.
 
-The steps (`docs/ARCHITECTURE.md` §3.3): fetch → classify → speech-to-text →
-extract (with the video model when the text isn't enough) → normalize → embed,
-then the item is `done` and the save confirmation is sent. Resolving entities
-(SAV-15) will go between normalize and embed.
+The steps (`docs/ARCHITECTURE.md` §3.3): fetch → classify and speech-to-text at
+the same time → extract (with the video model when the text isn't enough) →
+normalize → embed, then the item is `done` and the save note the extraction
+wrote is sent. Classify and speech-to-text both need only the fetched media,
+and neither reads the other's result. Resolving entities (SAV-15) will go
+between normalize and embed.
 
 **The type check** (decision record 0023) opens the normalize step: when the
 video model described a post of a built-in type without naming an entity, the
@@ -16,10 +18,14 @@ resolver's "which one?" question (SAV-15).
 
 **Resuming.** Each step writes its result to `enrichment_run` when it finishes,
 in the same transaction as its changes to the item. A job that is tried again
-reads the finished steps and continues after them. A failure that may pass
-later (a model or network error, a busy database) is recorded on the step and
-raised as `RetryLaterError`; the worker tries the job again until its last try,
-which marks the item `failed`.
+reads the finished steps and continues after them. Of two steps that run at the
+same time, one that finishes is kept even if the other fails: a failure that
+may pass later lets the other step finish first, and any other failure, the
+last try or the deadline stops it (`_settle_together`). The two steps take
+turns at the database, so a run never holds more than one connection. A failure
+that may pass later (a model or network error, a busy database) is recorded on
+the step and raised as `RetryLaterError`; the worker tries the job again until
+its last try, which marks the item `failed`.
 
 **Out of credits** (`ModelCreditsError`, HTTP 402) never passes by itself, and
 the next step would fail the same way. It is recorded on the step, the item is
@@ -39,14 +45,26 @@ step stored for a user who was deleted meanwhile is erased again.
 **Logs** hold ids, the type, outcomes and costs, never content. Each indexed
 item logs whether it was escalated, why, and what its model calls cost, which
 gives the escalation rate and the cost per item.
+
+**Timing** (SAV-40). Each run logs `indexing_run_timed`, and each part of it
+`indexing_step_timed`: `start` (the payload, the item and the reserved try),
+every step, `read_post` and `finish`, in the order they run. Each record has
+`duration_ms` and an `outcome`: `done`, `reused` for a step an earlier run
+finished, `failed` for a speech-to-text that failed without failing the save,
+or `error`/`cancelled` with the error's class name. Classify and speech-to-text
+are logged as each ends. The confirmation ends `done` only when the note was
+delivered, with `since_received_ms`, the user's wait; otherwise it ends with
+the confirmation's status (`failed`, `outside_reply_window`, `skipped`) and
+reason, without it. Model calls inside a step are logged by `app.models.timed`,
+with the same `saved_item_id` and `step`.
 """
 
 import asyncio
 import copy
 import logging
 import uuid
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final
@@ -58,6 +76,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.adapters.base import CaptureEvent
 from app.db.models import ItemStatus, SavedItem
 from app.ingestion.repository import lock_user
+from app.logging_config import Timer, log_context, milliseconds_since, timed
 from app.models.base import ContentPart, Image, Video
 from app.models.errors import ModelCreditsError, ModelError
 from app.pipeline.costs import CallCosts
@@ -83,7 +102,7 @@ from app.pipeline.recovery.runs import (
     record_step,
 )
 from app.pipeline.steps.classify import Classification, PostClassifier, TypeCheck
-from app.pipeline.steps.confirm import SaveConfirmer
+from app.pipeline.steps.confirm import Confirmation, ConfirmationStatus, SaveConfirmer
 from app.pipeline.steps.embed import ItemEmbedder
 from app.pipeline.steps.extract import ExtractionResult, Extractor, PostText
 from app.pipeline.steps.fetch import MediaDownloadError, MediaFetcher, MediaKind, StoredMedia
@@ -133,6 +152,15 @@ _START: Final = "start"
 # The key of the type check in the normalize step's output (decision record 0023).
 TYPE_CHECK: Final = "type_check"
 _RESUMABLE_STATUSES: Final = frozenset({ItemStatus.PENDING, ItemStatus.ENRICHING})
+# Timing records (`docs/development.md`, "Timing"): their messages, the parts of
+# a run that are not steps of their own, and the outcomes a record can have.
+RUN_TIMED_EVENT: Final = "indexing_run_timed"
+STEP_TIMED_EVENT: Final = "indexing_step_timed"
+READ_POST: Final = "read_post"
+FINISH: Final = "finish"
+OUTCOME_DONE: Final = "done"
+OUTCOME_REUSED: Final = "reused"
+OUTCOME_RETRY: Final = "retry"
 
 
 class IndexOutcome(StrEnum):
@@ -207,6 +235,14 @@ class _Run:
     finished: dict[Step, JsonObject]
     current: Step = Step.FETCH
     costs: CallCosts = field(default_factory=CallCosts)
+    speech_outcome: SpeechOutcome | None = None
+    last_try: bool = False
+    # The error of a step that ended the run while another step was still
+    # running; kept so the run's deadline can't turn it into a retry.
+    ending_error: BaseException | None = None
+    # Steps that run at the same time take turns at the database: a run uses
+    # one connection at a time, and their writes wait for the owner's row lock anyway.
+    database_turn: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def resume(self, step: Step) -> JsonObject | None:
         """Make `step` the current one, and return its output if it already finished."""
@@ -238,6 +274,131 @@ class _Attempt:
             "step": self.run.current if self.run is not None else _START,
             "error": describe(error),
         }
+
+
+@contextmanager
+def _timed_step(step: str, run: _Run | None = None) -> Iterator[Timer]:
+    """Time one part of a run, and name it in the model calls' timing records too.
+
+    A part that ends without setting an outcome is `reused` if an earlier run
+    finished it, and `done` otherwise.
+    """
+    with log_context(step=step), timed(logger, STEP_TIMED_EVENT, step=step) as timer:
+        yield timer
+        if timer.outcome is None:
+            reused = run is not None and step in run.finished
+            timer.outcome = OUTCOME_REUSED if reused else OUTCOME_DONE
+
+
+async def _settle_together(run: _Run, tasks: Mapping[Step, asyncio.Task[object]]) -> None:
+    """Wait for steps that run at the same time, and raise the failure that ends the run.
+
+    A failure that may pass later lets the other steps finish and record their
+    results, so the next run reuses them instead of paying for them again. Any
+    other failure (out of credits, the item gone, a bug, a cancellation) and
+    the last try cancel them as soon as they are not writing to the database,
+    since the item fails or stops anyway. The run's deadline, or a shutdown,
+    cancels every step still running.
+
+    The failure is then recorded on `run.current`: the step that failed,
+    preferring one that ends the run, or else the first step in order. A step
+    error that ends the run is kept in `run.ending_error` as soon as it is
+    seen, so a deadline that stops the wait for the other step (blocked on
+    the owner's row lock, say) still ends the run with that error.
+
+    Raises:
+        Exception: The chosen step's error.
+        asyncio.CancelledError: If a step was cancelled, or this wait was.
+    """
+    pending = set(tasks.values())
+    stopped: set[asyncio.Task[object]] = set()
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            _keep_ending_error(run, tasks, done)
+            if pending and any(_ends_run(task, last_try=run.last_try) for task in done):
+                # Stopped between database writes, never inside one, which would
+                # leave its connection unusable.
+                async with run.database_turn:
+                    stopped |= pending
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.wait(pending)
+                pending = set()
+    except asyncio.CancelledError:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        if run.ending_error is None:
+            run.current = next(
+                (step for step, task in tasks.items() if task.cancelled()), run.current
+            )
+        raise
+    failed = [step for step, task in tasks.items() if _failed(task, stopped)]
+    if not failed:
+        return
+    run.current = min(failed, key=lambda step: not _ends_run(tasks[step], last_try=run.last_try))
+    # A step that was cancelled raises its `CancelledError` here.
+    error = tasks[run.current].exception()
+    if error is not None:
+        raise error
+
+
+def _keep_ending_error(
+    run: _Run, tasks: Mapping[Step, asyncio.Task[object]], done: set[asyncio.Task[object]]
+) -> None:
+    """Remember the first step error that ends the run, and its step."""
+    for step, task in tasks.items():
+        if run.ending_error is None and task in done:
+            run.ending_error = _ending_error(task, last_try=run.last_try)
+            if run.ending_error is not None:
+                run.current = step
+
+
+def _failed(task: asyncio.Task[object], stopped: set[asyncio.Task[object]]) -> bool:
+    """Whether a finished step failed; a step cancelled because a sibling failed did not."""
+    if task.cancelled():
+        return task not in stopped
+    return task.exception() is not None
+
+
+def _ends_run(task: asyncio.Task[object], *, last_try: bool) -> bool:
+    """Whether a finished step's outcome ends the run, so its siblings are not waited for."""
+    return task.cancelled() or _ending_error(task, last_try=last_try) is not None
+
+
+def _ending_error(task: asyncio.Task[object], *, last_try: bool) -> BaseException | None:
+    """Return a finished step's error if it ends the run; `None` for a cancelled step."""
+    if task.cancelled():
+        return None
+    error = task.exception()
+    if error is None:
+        return None
+    passes_later = isinstance(error, RETRYABLE_ERRORS) and not isinstance(error, ModelCreditsError)
+    return error if last_try or not passes_later else None
+
+
+def _time_confirmation(timer: Timer, confirmation: Confirmation, event: CaptureEvent) -> None:
+    """Give the confirm step's record what happened to the note.
+
+    Only a delivered note logs `since_received_ms`, the user's wait from the
+    share; one that was not sent ends with its status and reason instead.
+    """
+    if confirmation.status is ConfirmationStatus.SENT:
+        timer.fields["since_received_ms"] = milliseconds_since(event.received_at)
+        return
+    timer.outcome = confirmation.status
+    timer.fields["reason"] = confirmation.reason
+
+
+def _media_fields(media: StoredMedia) -> dict[str, object]:
+    """The fetch step's timing fields: what was kept, never where it came from."""
+    return {
+        "media_kind": media.kind,
+        "unavailable_reason": media.unavailable_reason,
+        "has_audio": media.has_audio,
+        "media_duration_seconds": media.duration_seconds,
+    }
 
 
 def describe(error: BaseException) -> str:
@@ -326,6 +487,19 @@ class ItemIndexer:
                 and this is not the item's last try.
             Exception: Any other error, after the item is marked `failed`.
         """
+        with (
+            log_context(saved_item_id=str(saved_item_id)),
+            timed(logger, RUN_TIMED_EVENT) as timer,
+        ):
+            try:
+                outcome = await self._index(user_id, saved_item_id)
+            except RetryLaterError:
+                timer.outcome = OUTCOME_RETRY
+                raise
+            timer.outcome = outcome
+            return outcome
+
+    async def _index(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> IndexOutcome:
         attempt = _Attempt(user_id=user_id, item_id=saved_item_id)
         deadline = asyncio.timeout(self._run_deadline_seconds)
         try:
@@ -335,6 +509,10 @@ class ItemIndexer:
             except TimeoutError as error:
                 if not deadline.expired():
                     raise
+                if attempt.run is not None and attempt.run.ending_error is not None:
+                    # A step had already ended the run, e.g. out of credits, and
+                    # the deadline only stopped the wait for its sibling.
+                    raise attempt.run.ending_error from error
                 raise IndexingDeadlineError(
                     f"indexing ran past its deadline of {self._run_deadline_seconds} s"
                 ) from error
@@ -357,16 +535,28 @@ class ItemIndexer:
             raise
 
     async def _index_within_deadline(self, attempt: _Attempt) -> IndexOutcome:
-        event = await self._payloads.capture(attempt.user_id, attempt.item_id)
-        if event is None:
-            logger.info("indexing_payload_missing", extra={"saved_item_id": str(attempt.item_id)})
-            return IndexOutcome.GONE
-        started = await self._start(attempt)
-        if isinstance(started, IndexOutcome):
-            if attempt.acknowledgment is not None:
-                await self._acknowledger.send(attempt.acknowledgment)
-            return started
-        attempt.run = _Run(user_id=attempt.user_id, item_id=attempt.item_id, finished=started)
+        with _timed_step(_START) as timer:
+            event = await self._payloads.capture(attempt.user_id, attempt.item_id)
+            if event is None:
+                logger.info(
+                    "indexing_payload_missing", extra={"saved_item_id": str(attempt.item_id)}
+                )
+                timer.outcome = IndexOutcome.GONE
+                return IndexOutcome.GONE
+            # From the user's share, as the platform dated it, to this run's start.
+            timer.fields["since_received_ms"] = milliseconds_since(event.received_at)
+            started = await self._start(attempt)
+            if isinstance(started, IndexOutcome):
+                if attempt.acknowledgment is not None:
+                    await self._acknowledger.send(attempt.acknowledgment)
+                timer.outcome = started
+                return started
+        attempt.run = _Run(
+            user_id=attempt.user_id,
+            item_id=attempt.item_id,
+            finished=started,
+            last_try=attempt.last_try,
+        )
         await self._run_steps(attempt.run, event)
         return IndexOutcome.INDEXED
 
@@ -410,20 +600,32 @@ class ItemIndexer:
             return await finished_steps(session, attempt.item_id)
 
     async def _run_steps(self, run: _Run, event: CaptureEvent) -> None:
-        media = await self._fetch(run, event)
-        caption, collection = await self._post_text(run)
+        with _timed_step(Step.FETCH, run) as timer:
+            media = await self._fetch(run, event)
+            timer.fields.update(_media_fields(media))
+        with _timed_step(READ_POST, run):
+            caption, collection = await self._post_text(run)
         if media.kind is None and caption is None:
             raise NothingToIndexError("the item has no media and no caption")
-        classification = await self._classify(run, media, caption, collection)
-        transcript = await self._transcribe(run, media)
-        post = PostText(caption, collection, transcript)
-        extraction = await self._extract(run, classification, post, media)
-        summary, category, type_name = await self._normalize(
-            run, classification.type_name, extraction, post
+        classification, transcript = await self._classify_and_transcribe(
+            run, media, caption, collection
         )
-        await self._embed(run, summary, transcript)
-        await self._finish(run, media, type_name, extraction, has_speech=transcript is not None)
-        await self._confirm(run, event, category)
+        post = PostText(caption, collection, transcript)
+        with _timed_step(Step.EXTRACT, run) as timer:
+            extraction = await self._extract(run, classification, post, media)
+            timer.fields["escalation"] = extraction.escalation
+        with _timed_step(Step.NORMALIZE, run):
+            summary, type_name = await self._normalize(
+                run, classification.type_name, extraction, post
+            )
+        with _timed_step(Step.EMBED, run):
+            await self._embed(run, summary, transcript)
+        with _timed_step(FINISH, run):
+            await self._finish(run, media, type_name, extraction, has_speech=transcript is not None)
+        with _timed_step(Step.CONFIRM, run) as timer:
+            confirmation = await self._confirm(run, event, extraction)
+            if confirmation is not None:
+                _time_confirmation(timer, confirmation, event)
 
     async def _fetch(self, run: _Run, event: CaptureEvent) -> StoredMedia:
         output = run.resume(Step.FETCH)
@@ -448,6 +650,35 @@ class ItemIndexer:
         caption = item.caption if item.caption and item.caption.strip() else None
         return caption, item.collection
 
+    async def _classify_and_transcribe(
+        self, run: _Run, media: StoredMedia, caption: str | None, collection: str | None
+    ) -> tuple[Classification, str | None]:
+        """Classify and transcribe at the same time: both need only the fetched media.
+
+        Each step records its own result when it ends (`_settle_together`).
+        """
+        classify = asyncio.create_task(self._timed_classify(run, media, caption, collection))
+        transcribe = asyncio.create_task(self._timed_transcribe(run, media))
+        await _settle_together(run, {Step.CLASSIFY: classify, Step.TRANSCRIBE: transcribe})
+        return classify.result(), transcribe.result()
+
+    async def _timed_classify(
+        self, run: _Run, media: StoredMedia, caption: str | None, collection: str | None
+    ) -> Classification:
+        with _timed_step(Step.CLASSIFY, run) as timer:
+            classification = await self._classify(run, media, caption, collection)
+            timer.fields["type"] = classification.type_name
+        return classification
+
+    async def _timed_transcribe(self, run: _Run, media: StoredMedia) -> str | None:
+        with _timed_step(Step.TRANSCRIBE, run) as timer:
+            transcript = await self._transcribe(run, media)
+            if run.speech_outcome is not None:
+                timer.fields["speech_outcome"] = run.speech_outcome
+            if run.speech_outcome is SpeechOutcome.FAILED:
+                timer.outcome = RunStatus.FAILED
+        return transcript
+
     async def _classify(
         self, run: _Run, media: StoredMedia, caption: str | None, collection: str | None
     ) -> Classification:
@@ -471,10 +702,11 @@ class ItemIndexer:
     async def _transcribe(self, run: _Run, media: StoredMedia) -> str | None:
         output = run.resume(Step.TRANSCRIBE)
         if output is not None:
-            async with self._sessions() as session:
+            async with run.database_turn, self._sessions() as session:
                 item = await load_item(session, run.item_id)
             return item.transcript if item is not None and output.get("has_speech") else None
         speech = await self._steps.speech.transcribe(media)
+        run.speech_outcome = speech.outcome
         run.count(speech.costs)
         async with self._locked(run) as (session, item):
             item.transcript = speech.speech_text
@@ -501,7 +733,12 @@ class ItemIndexer:
         output = run.resume(Step.EXTRACT)
         if output is not None:
             return ExtractionResult.from_output(output)
-        extraction = await self._steps.extractor.extract(classification.type_name, post, media)
+        async with self._sessions() as session:
+            # The save note is written in the language the user last wrote in (record 0021).
+            language = await language_of(session, run.user_id)
+        extraction = await self._steps.extractor.extract(
+            classification.type_name, post, media, note_language=language
+        )
         run.count(extraction.costs)
         async with self._locked(run) as (session, _):
             await record_step(
@@ -515,22 +752,22 @@ class ItemIndexer:
 
     async def _normalize(
         self, run: _Run, type_name: str | None, extraction: ExtractionResult, post: PostText
-    ) -> tuple[str, str, str | None]:
+    ) -> tuple[str, str | None]:
         """Check the type against what the video model saw, then normalize the open values.
 
         The type check runs here, after the extraction was recorded, so a
         failed check is tried again without asking the video model again.
 
         Returns:
-            The item's summary, its normalized category, and its built-in type.
+            The item's summary and its built-in type.
         """
         output = run.resume(Step.NORMALIZE)
         if output is not None:
             async with self._sessions() as session:
                 item = await load_item(session, run.item_id)
-            if item is None or item.summary is None or item.category is None:
+            if item is None or item.summary is None:
                 raise _ItemGoneError
-            return item.summary, item.category, item.type
+            return item.summary, item.type
         document = copy.deepcopy(extraction.document)
         check = await self._check_type(run, type_name, extraction, post)
         if check is not None and not check.kept:
@@ -566,7 +803,7 @@ class ItemIndexer:
         await self._steps.normalizer.verify_aliases(
             normalization.confident_alias_ids(self._alias_min_probability)
         )
-        return values.summary, values.category, type_name
+        return values.summary, type_name
 
     async def _check_type(
         self, run: _Run, type_name: str | None, extraction: ExtractionResult, post: PostText
@@ -631,12 +868,14 @@ class ItemIndexer:
             },
         )
 
-    async def _confirm(self, run: _Run, event: CaptureEvent, category: str) -> None:
+    async def _confirm(
+        self, run: _Run, event: CaptureEvent, extraction: ExtractionResult
+    ) -> Confirmation | None:
+        """Send the save note; return the confirmation, or `None` if an earlier run sent it."""
         if run.resume(Step.CONFIRM) is not None:
-            return
+            return None
         async with self._locked(run) as (session, item):
             recipient = await recipient_of(session, run.user_id, event.platform)
-            language = await language_of(session, run.user_id)
             collection = item.collection
             source_message_id = item.source_message_id
             # Read and marked under the owner's row lock: a collection the chat
@@ -650,8 +889,8 @@ class ItemIndexer:
             )
         confirmation = await self._steps.confirmer.confirm(
             recipient_id=recipient,
-            language=language,
-            category=category,
+            note=extraction.save_note,
+            note_language=extraction.note_language,
             collection=collection,
             source_message_id=source_message_id,
             last_user_message_at=event.received_at,
@@ -669,15 +908,17 @@ class ItemIndexer:
                     },
                 )
         except _ItemGoneError:
-            return
+            return confirmation
         logger.info(
             "save_confirmation_finished",
             extra={
                 "saved_item_id": str(run.item_id),
                 "status": confirmation.status,
                 "reason": confirmation.reason,
+                "note_problem": confirmation.note_problem,
             },
         )
+        return confirmation
 
     async def _media_parts(self, media: StoredMedia) -> Sequence[ContentPart]:
         if media.media_key is None or media.mime_type is None:
@@ -694,7 +935,7 @@ class ItemIndexer:
         Raises:
             _ItemGoneError: If the user or the item was deleted.
         """
-        async with self._sessions() as session, session.begin():
+        async with run.database_turn, self._sessions() as session, session.begin():
             if not await lock_user(session, run.user_id):
                 raise _ItemGoneError
             item = await load_item(session, run.item_id)
