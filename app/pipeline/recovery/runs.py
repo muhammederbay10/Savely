@@ -95,14 +95,18 @@ async def finished_steps(session: AsyncSession, saved_item_id: uuid.UUID) -> dic
     return {Step(row.step): dict(row.output or {}) for row in rows}
 
 
-async def save_confirmation_misses_collection(
+async def collection_needs_own_confirmation(
     session: AsyncSession, saved_item_id: uuid.UUID
 ) -> bool:
-    """Tell whether a collection set now would be in no save confirmation of the item.
+    """Tell whether a collection set now needs its own "Saved to …" message.
 
-    That is so when the confirmation started to be sent (`confirmation_started`)
-    or the item's indexing failed for good, so none will be sent. Call it under
-    the owner's row lock, which the indexer and the sweeper also hold for both.
+    That is so when the item's save confirmation already started to be sent
+    (`confirmation_started`), so it can't name the collection any more. An
+    item whose indexing failed for good never does: its failure notice
+    (`app.pipeline.recovery.failure_notice`) reads the collection when it is
+    sent, and "Saved to …" would say it was saved. Call it under the owner's
+    row lock, which the indexer and the sweeper also hold to start the
+    confirmation and to fail the item.
 
     Args:
         session: The session to work in.
@@ -112,7 +116,9 @@ async def save_confirmation_misses_collection(
         Whether the caller must confirm the collection itself.
     """
     status = await session.scalar(select(SavedItem.status).where(SavedItem.id == saved_item_id))
-    return status == ItemStatus.FAILED or await confirmation_started(session, saved_item_id)
+    if status == ItemStatus.FAILED:
+        return False
+    return await confirmation_started(session, saved_item_id)
 
 
 async def confirmation_started(session: AsyncSession, saved_item_id: uuid.UUID) -> bool:

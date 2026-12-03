@@ -418,5 +418,8 @@ def pipeline_settings(**overrides: object) -> PipelineSettings:
         "indexing_stale_after_seconds": 300,
         "indexing_sweep_batch_size": 10,
         "indexing_job_timeout_seconds": 60,
+        # Below every recording allowance the tests set (down to 0.1 s).
+        "failure_notice_timeout_seconds": 0.05,
+        "failure_notice_max_output_tokens": 400,
     }
     return PipelineSettings(_env_file=None, **{**values, **overrides})  # type: ignore[arg-type]

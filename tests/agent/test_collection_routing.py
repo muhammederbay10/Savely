@@ -510,21 +510,23 @@ async def fail_indexing(stores: ChatStores, item: SavedItem) -> None:
         )
 
 
-async def test_a_name_for_an_item_whose_indexing_failed_is_confirmed_once(
+async def test_a_name_for_an_item_whose_indexing_failed_is_left_to_its_failure_notice(
     chat_stores: ChatStores,
 ) -> None:
+    """SAV-46: "Saved to Filmler" would say a failed save was saved."""
     user_id = await chat_stores.new_user(SENDER_ID)
     await set_language(chat_stores, user_id, "tr")
     chat = answering(chat_stores, routing_model(NAMES_IT))
     share, receipt = await text_right_after(chat_stores, user_id, COLLECTION)
-    # Failed before the label: no save confirmation will ever name it.
+    # Failed before the label: its failure notice was claimed then, and names the
+    # collection if it is sent after this (tests/pipeline/recovery/test_failure_notice_erasure.py).
     await fail_indexing(chat_stores, await item_of(chat_stores, share))
 
     first = await chat.responder.respond(user_id, receipt, last_try=False)
     again = await chat.responder.respond(user_id, receipt, last_try=True)
 
-    assert (first, again) == (ChatOutcome.COLLECTION_CONFIRMED, ChatOutcome.ALREADY_SENT)
-    assert chat.sent_texts() == ["Filmler koleksiyonuna kaydedildi"]
+    assert (first, again) == (ChatOutcome.COLLECTION_HINT, ChatOutcome.COLLECTION_HINT)
+    assert chat.sent_texts() == []
     assert (await item_of(chat_stores, share)).collection == COLLECTION
 
 
@@ -537,8 +539,8 @@ async def test_a_label_whose_indexing_fails_afterwards_is_left_to_the_indexer_on
     share, receipt = await text_right_after(chat_stores, user_id, COLLECTION)
     first = await chat.responder.respond(user_id, receipt, last_try=False)
     item = await item_of(chat_stores, share)
-    # Indexing then fails for good: the indexer claims and sends the collection
-    # confirmation (tests/pipeline/test_indexer.py).
+    # Indexing then fails for good: the indexer claims and sends the failure
+    # notice, which names the collection (tests/pipeline/test_failed_save_notices.py).
     await fail_indexing(chat_stores, item)
     await start_save_confirmation(chat_stores, item)
 

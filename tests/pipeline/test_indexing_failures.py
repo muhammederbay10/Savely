@@ -215,7 +215,10 @@ async def test_out_of_credits_at_extraction_fails_the_item_and_keeps_the_finishe
         Step.CLASSIFY: "done",
         Step.TRANSCRIBE: "done",
         Step.EXTRACT: "failed",
+        # The failure notice (SAV-46), not a save confirmation.
+        Step.CONFIRM: "done",
     }
+    assert runs[Step.CONFIRM].output["after_failure"] is True
 
 
 # --- A transcription failure that isn't credits doesn't fail the save ----------------

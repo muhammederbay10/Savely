@@ -107,6 +107,14 @@ class PipelineSettings(BaseSettings):
         indexing_sweep_batch_size: The most stuck items one sweep repairs
             (`INDEXING_SWEEP_BATCH_SIZE`); the next sweep takes the rest. Items
             whose owner's row is locked are skipped and don't count.
+        failure_notice_timeout_seconds: The longest the text model may take to
+            write the notice of an item that failed for good, its retries
+            included (`FAILURE_NOTICE_TIMEOUT_SECONDS`); then the generic error
+            line is sent. It must be shorter than
+            `indexing_failure_recording_seconds`, which also covers the send.
+        failure_notice_max_output_tokens: Upper limit on the length of that
+            notice's reply, hidden reasoning included
+            (`FAILURE_NOTICE_MAX_OUTPUT_TOKENS`).
     """
 
     model_config = SettingsConfigDict(
@@ -150,6 +158,9 @@ class PipelineSettings(BaseSettings):
     indexing_stale_after_seconds: float = Field(gt=0, allow_inf_nan=False)
     indexing_sweep_batch_size: int = Field(gt=0)
 
+    failure_notice_timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
+    failure_notice_max_output_tokens: int = Field(gt=0)
+
     @model_validator(mode="after")
     def _the_run_ends_itself_before_arq_does(self) -> Self:
         own_budget = (
@@ -179,6 +190,15 @@ class PipelineSettings(BaseSettings):
             raise ValueError(
                 "indexing_stale_after_seconds must be longer than indexing_job_timeout_seconds "
                 "plus indexing_retry_delay_seconds times indexing_max_tries"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _the_failure_notice_leaves_time_to_send_it(self) -> Self:
+        if self.failure_notice_timeout_seconds >= self.indexing_failure_recording_seconds:
+            raise ValueError(
+                "failure_notice_timeout_seconds must be shorter than "
+                "indexing_failure_recording_seconds"
             )
         return self
 

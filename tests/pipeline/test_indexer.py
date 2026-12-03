@@ -14,16 +14,18 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.replies.messenger import OutgoingMessage, SendResult
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.db.models import EnrichmentRun, ItemStatus, SavedItem, Vocabulary
 from app.logging_config import configure_logging
 from app.models.base import TranscriptionAttempt, YesNoAnswer
-from app.models.errors import ModelUnavailableError
+from app.models.errors import ModelCreditsError, ModelUnavailableError
 from app.pipeline.indexer import IndexOutcome, RetryLaterError
 from app.pipeline.media.tools import MediaProbe
 from app.pipeline.recovery.runs import Step, confirmation_started
 from app.pipeline.steps.classify import NONE_OF_THESE
 from app.types.registry import UnknownContentTypeError
 from tests.pipeline.harness import MAX_TRIES, Pipeline, add_item, add_user, load
+from tests.pipeline.notices import NoticeModel, notice_text
 from tests.pipeline.support import (
     ESCALATION_MODEL,
     FALLBACK_STT_MODEL,
@@ -528,28 +530,11 @@ async def test_an_item_whose_tries_are_spent_is_failed_without_any_step(
     assert pipeline.text_model.requests == []
 
 
-# --- A named collection is confirmed even when indexing fails for good (SAV-39) ---------
+# --- An item that fails for good gets one failure notice (SAV-39, SAV-46) ---------------
+# The cases of SAV-46 are in tests/pipeline/test_failed_save_notices.py.
 
 
-async def test_a_named_item_whose_indexing_fails_gets_one_collection_confirmation(
-    pipeline: Pipeline,
-) -> None:
-    user_id = await add_user(pipeline.sessions, language="tr")
-    item_id = await add_item(
-        pipeline.sessions, pipeline, capture_event(user_id, media_url=None), collection="Filmler"
-    )
-
-    outcome = await pipeline.indexer().index(user_id, item_id)
-    again = await pipeline.indexer().index(user_id, item_id)
-
-    assert (outcome, again) == (IndexOutcome.FAILED, IndexOutcome.NOT_PENDING)
-    assert [text for _, text in pipeline.messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
-    confirm = (await runs_of(pipeline, item_id))["confirm"]
-    assert confirm.status == "done"
-    assert confirm.output["after_failure"] is True
-
-
-async def test_a_named_item_whose_tries_are_spent_gets_one_collection_confirmation(
+async def test_a_named_item_whose_tries_are_spent_gets_one_notice_naming_its_collection(
     pipeline: Pipeline,
 ) -> None:
     user_id = await add_user(pipeline.sessions)
@@ -562,16 +547,31 @@ async def test_a_named_item_whose_tries_are_spent_gets_one_collection_confirmati
     outcome = await pipeline.indexer(max_tries=MAX_TRIES).index(user_id, item_id)
 
     assert outcome is IndexOutcome.FAILED
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved to Food"]
+    assert [text for _, text in pipeline.messenger.sent] == [notice_text("en", "Food")]
+    confirm = (await runs_of(pipeline, item_id))["confirm"]
+    assert (confirm.status, confirm.output["after_failure"]) == ("done", True)
 
 
-async def test_an_item_without_a_collection_that_fails_sends_nothing(pipeline: Pipeline) -> None:
-    user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, media_url=None))
+async def test_a_failed_notice_model_sends_the_generic_error_line_instead(
+    pipeline: Pipeline,
+) -> None:
+    pipeline.notice_model = NoticeModel(
+        [ModelCreditsError("generate failed: HTTP 402", operation="generate", model="fake/notice")]
+    )
+    user_id = await add_user(pipeline.sessions, language="tr")
+    item_id = await add_item(
+        pipeline.sessions, pipeline, capture_event(user_id, media_url=None), collection="Filmler"
+    )
 
     assert await pipeline.indexer().index(user_id, item_id) is IndexOutcome.FAILED
-    assert pipeline.messenger.sent == []
-    assert "confirm" not in await runs_of(pipeline, item_id)
+
+    assert [text for _, text in pipeline.messenger.sent] == [EMERGENCY_ERROR_TEXT]
+    confirm = (await runs_of(pipeline, item_id))["confirm"]
+    assert confirm.status == "done"
+    assert (confirm.output["notice_source"], confirm.output["notice_problem"]) == (
+        "generic_error",
+        "model_error",
+    )
 
 
 async def test_a_named_item_that_recovers_after_a_retry_gets_only_its_save_confirmation(

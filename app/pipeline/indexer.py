@@ -84,11 +84,11 @@ from app.pipeline.media.storage import MediaNotFoundError, MediaStore
 from app.pipeline.media.tools import MediaToolError
 from app.pipeline.payloads import CaptureSource
 from app.pipeline.prompts import PipelinePrompts
-from app.pipeline.recovery.acknowledgment import (
+from app.pipeline.recovery.failure_notice import (
     CONFIRMATION_RUN_STATUS,
-    CollectionAcknowledger,
-    CollectionAcknowledgment,
-    claim_collection_acknowledgment,
+    FailureNotice,
+    FailureNotifier,
+    claim_failure_notice,
 )
 from app.pipeline.recovery.runs import (
     JsonObject,
@@ -265,7 +265,7 @@ class _Attempt:
     item_id: uuid.UUID
     run: _Run | None = None
     last_try: bool = False
-    acknowledgment: CollectionAcknowledgment | None = None
+    failure_notice: FailureNotice | None = None
 
     def log_details(self, error: BaseException) -> dict[str, object]:
         """Return the log fields of a failure: ids, where it happened, what it was."""
@@ -426,6 +426,7 @@ class ItemIndexer:
         steps: PipelineSteps,
         registry: ContentTypeRegistry,
         prompts: PipelinePrompts,
+        failure_notifier: FailureNotifier,
         *,
         alias_min_probability: float,
         run_deadline_seconds: float,
@@ -440,6 +441,7 @@ class ItemIndexer:
             steps: The steps.
             registry: The built-in types.
             prompts: The wording; its version is recorded with each step.
+            failure_notifier: Tells the user when their item fails for good.
             alias_min_probability: `VOCAB_ALIAS_MIN_PROBABILITY`.
             run_deadline_seconds: `INDEXING_RUN_DEADLINE_SECONDS`: how long a whole
                 run may take, from before the payload is read, before it is stopped
@@ -458,7 +460,7 @@ class ItemIndexer:
         self._run_deadline_seconds = run_deadline_seconds
         self._failure_recording_seconds = failure_recording_seconds
         self._max_tries = max_tries
-        self._acknowledger = CollectionAcknowledger(sessions, steps.confirmer)
+        self._failure_notifier = failure_notifier
 
     async def index(self, user_id: uuid.UUID, saved_item_id: uuid.UUID) -> IndexOutcome:
         """Index one item, continuing after the steps an earlier try finished.
@@ -505,7 +507,7 @@ class ItemIndexer:
         try:
             try:
                 async with deadline:
-                    return await self._index_within_deadline(attempt)
+                    return await self._index_within_deadline(attempt, deadline.when())
             except TimeoutError as error:
                 if not deadline.expired():
                     raise
@@ -534,7 +536,9 @@ class ItemIndexer:
             await self._fail(attempt, error)
             raise
 
-    async def _index_within_deadline(self, attempt: _Attempt) -> IndexOutcome:
+    async def _index_within_deadline(
+        self, attempt: _Attempt, run_ends_at: float | None
+    ) -> IndexOutcome:
         with _timed_step(_START) as timer:
             event = await self._payloads.capture(attempt.user_id, attempt.item_id)
             if event is None:
@@ -547,8 +551,8 @@ class ItemIndexer:
             timer.fields["since_received_ms"] = milliseconds_since(event.received_at)
             started = await self._start(attempt)
             if isinstance(started, IndexOutcome):
-                if attempt.acknowledgment is not None:
-                    await self._acknowledger.send(attempt.acknowledgment)
+                if attempt.failure_notice is not None:
+                    await self._failure_notifier.send(attempt.failure_notice, send_by=run_ends_at)
                 timer.outcome = started
                 return started
         attempt.run = _Run(
@@ -584,7 +588,7 @@ class ItemIndexer:
                 # Every try is spent (a run reserved the last one and was then
                 # cancelled, and arq ran the job again). No step runs.
                 item.status = ItemStatus.FAILED
-                attempt.acknowledgment = await claim_collection_acknowledgment(session, item)
+                attempt.failure_notice = await claim_failure_notice(session, item)
                 logger.warning(
                     "saved_item_tries_spent",
                     extra={
@@ -992,7 +996,7 @@ class ItemIndexer:
         record_by = asyncio.get_running_loop().time() + self._failure_recording_seconds
         try:
             async with asyncio.timeout_at(record_by):
-                await self._record_failure(attempt, error, item_status)
+                await self._record_failure(attempt, error, item_status, record_by)
         except TimeoutError:
             logger.error(
                 "indexing_failure_not_recorded",
@@ -1003,15 +1007,20 @@ class ItemIndexer:
             )
 
     async def _record_failure(
-        self, attempt: _Attempt, error: BaseException, item_status: ItemStatus
+        self,
+        attempt: _Attempt,
+        error: BaseException,
+        item_status: ItemStatus,
+        record_by: float,
     ) -> None:
         """Write the item's status and, once a step had started, that step's failure.
 
         A failure before the first step records no step, so every step that
-        already finished stays finished. An item failed for good that has a
-        collection gets the collection confirmation, after the commit.
+        already finished stays finished. An item failed for good gets its
+        failure notice after the commit, by `record_by`: its wording stops early
+        enough to leave time to send it (SAV-46).
         """
-        acknowledgment: CollectionAcknowledgment | None = None
+        failure_notice: FailureNotice | None = None
         try:
             async with self._sessions() as session, session.begin():
                 if not await lock_user(session, attempt.user_id):
@@ -1023,7 +1032,7 @@ class ItemIndexer:
                 if item.status in _RESUMABLE_STATUSES:
                     item.status = item_status
                     if item_status is ItemStatus.FAILED:
-                        acknowledgment = await claim_collection_acknowledgment(session, item)
+                        failure_notice = await claim_failure_notice(session, item)
                 if attempt.run is not None:
                     await record_step(
                         session,
@@ -1032,8 +1041,8 @@ class ItemIndexer:
                         RunStatus.FAILED,
                         error=describe(error),
                     )
-            if acknowledgment is not None:
-                await self._acknowledger.send(acknowledgment)
+            if failure_notice is not None:
+                await self._failure_notifier.send(failure_notice, send_by=record_by)
         except (SQLAlchemyError, OSError) as record_error:
             # The database is what failed; the job's own outcome still stands.
             logger.error(

@@ -34,6 +34,7 @@ from app.pipeline.recovery.sweeper import StuckItemSweeper
 from app.pipeline.worker import WorkerResources, build_worker
 from tests.pipeline.conftest import hold_owner_lock
 from tests.pipeline.harness import Pipeline, add_item, add_user, load
+from tests.pipeline.notices import notice_text
 from tests.pipeline.support import (
     capture_event,
     open_extraction,
@@ -133,7 +134,7 @@ async def test_a_stuck_item_without_tries_left_is_failed(
     assert await queued_index_jobs(ingestion_redis, item_id) == 0
 
 
-async def test_a_stuck_named_item_that_is_failed_gets_one_collection_confirmation(
+async def test_a_stuck_named_item_that_is_failed_gets_one_notice_naming_its_collection(
     pipeline: Pipeline, job_queue: ArqJobQueue
 ) -> None:
     _, item_id = await new_item(pipeline, attempts=MAX_TRIES)
@@ -147,7 +148,7 @@ async def test_a_stuck_named_item_that_is_failed_gets_one_collection_confirmatio
     second = await sweeper(pipeline, job_queue).sweep()
 
     assert (first.failed, second.failed) == (1, 0)
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved to Food"]
+    assert [text for _, text in pipeline.messenger.sent] == [notice_text("en", "Food")]
 
 
 async def test_a_stuck_item_whose_payload_is_gone_is_failed(
