@@ -43,6 +43,7 @@ from enum import StrEnum
 
 import httpx
 
+from app.agent.replies.templates import FALLBACK_LANGUAGE
 from app.models.base import (
     GenerationRequest,
     GenerationResult,
@@ -340,9 +341,15 @@ def type_request(
 
 
 def post_text(post: PostText) -> str:
-    """Return the post's collection, caption and transcript in production's wording."""
+    """Return the post's collection, caption and transcript in production's wording.
+
+    The cases record no user language, so the save note is asked in
+    `FALLBACK_LANGUAGE`, as production asks it for a user whose language is
+    not known yet; the extraction step sends `note_language=None` for the same.
+    """
     missing = PIPELINE_PROMPTS.missing_value
     return PIPELINE_PROMPTS.extraction_input.format(
+        note_language=FALLBACK_LANGUAGE,
         collection=post.collection or missing,
         caption=post.caption or missing,
         transcript=post.transcript or missing,
@@ -576,7 +583,7 @@ async def _ask_extraction(
     reservation = ledger.reserve(estimate)
     try:
         extraction, _, _ = await extractor.ask_escalation_model(
-            _type_name(inferred), post, list(parts)
+            _type_name(inferred), post, list(parts), note_language=None
         )
     finally:
         _settle(recorder, Step.EXTRACTION, ledger, reservation, calls)
