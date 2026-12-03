@@ -158,7 +158,7 @@ async def test_a_named_venue_keeps_its_name_and_its_area(
 
 async def _extract(extractor: Extractor, caption: str) -> PlaceExtraction:
     post = PostText(caption=caption, collection=None, transcript=None)
-    result = await extractor.extract(PLACE, post, NO_MEDIA)
+    result = await extractor.extract(PLACE, post, NO_MEDIA, note_language=None)
     return PlaceExtraction.model_validate(result.document)
 
 

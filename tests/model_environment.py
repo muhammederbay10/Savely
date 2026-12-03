@@ -1,6 +1,6 @@
 """The model settings used across tests, as environment variables.
 
-The values are the approved model ids (decision record 0008) with dummy
+The values are the approved model ids (decision records 0008 and 0022) with dummy
 endpoints and a dummy key. Nothing here can reach a real provider.
 """
 
@@ -17,7 +17,7 @@ MODEL_ENVIRONMENT = {
     "TEXT_MODEL_PROVIDER": "coreweave/fp8",
     "TEXT_MODEL_PROVIDER_NAME": "CoreWeave",
     "TEXT_TIMEOUT_SECONDS": "30",
-    "ESCALATION_MODEL": "google/gemini-2.5-flash",
+    "ESCALATION_MODEL": "google/gemini-3.5-flash-lite",
     "ESCALATION_TIMEOUT_SECONDS": "90",
     "TRANSCRIPTION_MODEL": "microsoft/mai-transcribe-2",
     "TRANSCRIPTION_RESPONSE_FORMAT": "verbose_json",

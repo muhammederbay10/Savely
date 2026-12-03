@@ -27,12 +27,14 @@ Rejecting an alias (`app.pipeline.vocabulary.renormalize`) normalizes again only
 items that matched through it.
 """
 
+import asyncio
 import logging
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -61,6 +63,9 @@ RAW_FIELD: Final = "field"
 RAW_USER_SET: Final = "user_set"
 PROVENANCE_VALUES: Final = "values"
 PROVENANCE_ALIAS_ID: Final = "alias_id"
+
+# A value is decided once per field and canonical form of its wording.
+type _ValueKey = tuple[str, str]
 
 # Code checks of the privacy gate. They read characters, not words of any language.
 _HANDLE_OR_EMAIL = re.compile(r"@\w")
@@ -94,6 +99,10 @@ class _MatchDecision:
     answered: bool
 
 
+# Wording with no nearby value of its field is new without asking the model.
+_NO_CANDIDATES: Final = _MatchDecision(candidate=None, probability=None, answered=True)
+
+
 @dataclass(frozen=True)
 class VocabularyRules:
     """The thresholds of normalization, from `PipelineSettings`.
@@ -105,6 +114,7 @@ class VocabularyRules:
         max_value_length: `VOCAB_MAX_VALUE_LENGTH`.
         phone_min_digits: `VOCAB_PHONE_MIN_DIGITS`.
         match_candidates: `VOCAB_MATCH_CANDIDATES`.
+        normalize_concurrency: `VOCAB_NORMALIZE_CONCURRENCY`.
     """
 
     privacy_min_probability: float
@@ -113,6 +123,7 @@ class VocabularyRules:
     max_value_length: int
     phone_min_digits: int
     match_candidates: int
+    normalize_concurrency: int
 
 
 @dataclass(frozen=True)
@@ -255,6 +266,14 @@ class Normalizer:
     async def normalize(self, open_values: Sequence[OpenValue]) -> Normalization:
         """Normalize open values; the same wording in the same field is decided once.
 
+        The model calls of different values run at the same time, at most
+        `VOCAB_NORMALIZE_CONCURRENCY` at once; the database is read and written
+        in one session at a time. First the exact hits, then the privacy gates
+        of the rest, then one embedding call for all wording that passed, then
+        match-or-new in rounds: the first value of each field, then the second,
+        and so on. A value one wording adds can be the candidate the next
+        wording of its field matches, so a field's values keep their order.
+
         Args:
             open_values: The values, with their paths.
 
@@ -262,20 +281,42 @@ class Normalizer:
             What each value became, by its path.
 
         Raises:
-            ModelError: If a decision or embedding call failed.
+            ModelError: If a decision or embedding call failed; the calls still
+                running are stopped.
             sqlalchemy.exc.SQLAlchemyError: If the database failed.
         """
-        decided: dict[tuple[str, str], NormalizedValue] = {}
-        values: dict[str, NormalizedValue] = {}
-        costs = CallCosts()
+        wordings: dict[_ValueKey, str] = {}
         for open_value in open_values:
-            key = (open_value.field, vocabulary.canonical_form(open_value.wording))
-            if key not in decided:
-                decided[key], call_costs = await self._normalize_one(
-                    open_value.field, open_value.wording
-                )
-                costs = costs + call_costs
-            values[open_value.path] = decided[key]
+            wordings.setdefault(_key_of(open_value.field, open_value.wording), open_value.wording)
+        decided = await self._exact_hits(wordings)
+        limit = asyncio.Semaphore(self._rules.normalize_concurrency)
+        undecided = [key for key in wordings if key not in decided]
+        gates = await _all_or_stop(
+            _limited(limit, partial(self._passes_privacy_gate, key[0], wordings[key]))
+            for key in undecided
+        )
+        costs = CallCosts()
+        shareable: list[_ValueKey] = []
+        for key, (is_generic, gate_costs) in zip(undecided, gates, strict=True):
+            costs = costs + gate_costs
+            if is_generic:
+                shareable.append(key)
+            else:
+                decided[key] = NormalizedValue(wordings[key].strip(), NormalizeOutcome.PRIVATE)
+        if shareable:
+            embedded = await self._embedder.embed([form for _, form in shareable])
+            costs = costs.add(embedded.cost_usd)
+            embeddings = {
+                key: list(vector) for key, vector in zip(shareable, embedded.vectors, strict=True)
+            }
+            for keys in _rounds(shareable):
+                matched, round_costs = await self._match_or_add(keys, wordings, embeddings, limit)
+                decided.update(matched)
+                costs = costs + round_costs
+        values = {
+            open_value.path: decided[_key_of(open_value.field, open_value.wording)]
+            for open_value in open_values
+        }
         _log_outcomes(open_values, values)
         return Normalization(values=values, costs=costs)
 
@@ -300,47 +341,72 @@ class Normalizer:
                 ):
                     logger.info("vocabulary_alias_verified", extra={"alias_id": str(alias_id)})
 
-    async def _normalize_one(
-        self, vocabulary_field: str, wording: str
-    ) -> tuple[NormalizedValue, CallCosts]:
-        form = vocabulary.canonical_form(wording)
+    async def _exact_hits(
+        self, wordings: Mapping[_ValueKey, str]
+    ) -> dict[_ValueKey, NormalizedValue]:
+        """Find the values whose wording equals a value or a verified alias, with no model call."""
+        hits: dict[_ValueKey, NormalizedValue] = {}
         async with self._sessions() as session:
-            exact = await vocabulary.find_exact(session, vocabulary_field, form)
-        if exact is not None:
-            outcome = (
-                NormalizeOutcome.EXACT_VALUE
-                if exact.alias_id is None
-                else NormalizeOutcome.EXACT_ALIAS
-            )
-            normalized = NormalizedValue(exact.value, outcome, exact.vocabulary_id, exact.alias_id)
-            return normalized, CallCosts()
-        is_generic, costs = await self._passes_privacy_gate(vocabulary_field, wording)
-        if not is_generic:
-            return NormalizedValue(wording.strip(), NormalizeOutcome.PRIVATE), costs
-        embedded = await self._embedder.embed([form])
-        costs = costs.add(embedded.cost_usd)
-        embedding = list(embedded.vectors[0])
+            for key in wordings:
+                exact = await vocabulary.find_exact(session, *key)
+                if exact is None:
+                    continue
+                outcome = (
+                    NormalizeOutcome.EXACT_VALUE
+                    if exact.alias_id is None
+                    else NormalizeOutcome.EXACT_ALIAS
+                )
+                hits[key] = NormalizedValue(
+                    exact.value, outcome, exact.vocabulary_id, exact.alias_id
+                )
+        return hits
+
+    async def _match_or_add(
+        self,
+        keys: Sequence[_ValueKey],
+        wordings: Mapping[_ValueKey, str],
+        embeddings: Mapping[_ValueKey, list[float]],
+        limit: asyncio.Semaphore,
+    ) -> tuple[dict[_ValueKey, NormalizedValue], CallCosts]:
+        """Match shareable wording of different fields to nearby values, or add it as new."""
+        candidates: dict[_ValueKey, list[vocabulary.Candidate]] = {}
         async with self._sessions() as session:
-            excluded = await vocabulary.rejected_value_ids(session, vocabulary_field, form)
-            candidates = await vocabulary.nearest_values(
-                session,
-                vocabulary_field,
-                embedding,
-                limit=self._rules.match_candidates,
-                excluded_ids=excluded,
-            )
-        if candidates:
-            decision, decision_costs = await self._match_or_new(
-                vocabulary_field, wording, candidates
-            )
+            for key in keys:
+                vocabulary_field, form = key
+                excluded = await vocabulary.rejected_value_ids(session, vocabulary_field, form)
+                candidates[key] = await vocabulary.nearest_values(
+                    session,
+                    vocabulary_field,
+                    embeddings[key],
+                    limit=self._rules.match_candidates,
+                    excluded_ids=excluded,
+                )
+        to_decide = [key for key in keys if candidates[key]]
+        decisions = await _all_or_stop(
+            _limited(limit, partial(self._match_or_new, key[0], wordings[key], candidates[key]))
+            for key in to_decide
+        )
+        decided_by_key = dict(zip(to_decide, decisions, strict=True))
+        values: dict[_ValueKey, NormalizedValue] = {}
+        costs = CallCosts()
+        for key in keys:
+            decision, decision_costs = decided_by_key.get(key, (_NO_CANDIDATES, CallCosts()))
             costs = costs + decision_costs
-            if not decision.answered:
-                return NormalizedValue(wording.strip(), NormalizeOutcome.UNDECIDED), costs
-            if decision.candidate is not None:
-                return await self._record_match(form, decision), costs
+            values[key] = await self._record_decision(key, wordings[key], embeddings[key], decision)
+        return values, costs
+
+    async def _record_decision(
+        self, key: _ValueKey, wording: str, embedding: list[float], decision: _MatchDecision
+    ) -> NormalizedValue:
+        """Store what match-or-new decided: a candidate alias, a new value, or nothing."""
+        vocabulary_field, form = key
+        if not decision.answered:
+            return NormalizedValue(wording.strip(), NormalizeOutcome.UNDECIDED)
+        if decision.candidate is not None:
+            return await self._record_match(form, decision)
         async with self._sessions() as session, session.begin():
             vocabulary_id = await vocabulary.add_value(session, vocabulary_field, form, embedding)
-        return NormalizedValue(form, NormalizeOutcome.NEW, vocabulary_id), costs
+        return NormalizedValue(form, NormalizeOutcome.NEW, vocabulary_id)
 
     async def _passes_privacy_gate(
         self, vocabulary_field: str, wording: str
@@ -411,6 +477,48 @@ class Normalizer:
             alias_id,
             decision.probability,
         )
+
+
+def _key_of(vocabulary_field: str, wording: str) -> _ValueKey:
+    return vocabulary_field, vocabulary.canonical_form(wording)
+
+
+def _rounds(keys: Sequence[_ValueKey]) -> list[list[_ValueKey]]:
+    """Split values into rounds: the first value of each field, then the second, and so on."""
+    by_field: dict[str, list[_ValueKey]] = {}
+    for key in keys:
+        by_field.setdefault(key[0], []).append(key)
+    return [
+        [field_keys[index] for field_keys in by_field.values() if index < len(field_keys)]
+        for index in range(max(len(field_keys) for field_keys in by_field.values()))
+    ]
+
+
+async def _limited[T](limit: asyncio.Semaphore, call: Callable[[], Awaitable[T]]) -> T:
+    """Make the call once a slot is free; a call cancelled while waiting is never made."""
+    async with limit:
+        return await call()
+
+
+async def _all_or_stop[T](calls: Iterable[Awaitable[T]]) -> list[T]:
+    """Await calls at the same time and return their results in order.
+
+    Unlike `asyncio.gather`, the first error stops the calls still running
+    before it is raised, so no model call goes on for a result nobody reads.
+    """
+    tasks = [asyncio.ensure_future(call) for call in calls]
+    if not tasks:
+        return []
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for task in tasks:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            raise error
+    return [task.result() for task in tasks]
 
 
 def _phone_like(min_digits: int) -> re.Pattern[str]:

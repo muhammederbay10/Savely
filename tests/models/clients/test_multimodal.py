@@ -9,7 +9,7 @@ from tests.models.support import (
     load_fixture,
 )
 
-ESCALATION_MODEL = "google/gemini-2.5-flash"
+ESCALATION_MODEL = "google/gemini-3.5-flash-lite"
 ENTITY_SCHEMA = OutputSchema(name="entity", schema={"type": "object"})
 
 

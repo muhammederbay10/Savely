@@ -1,0 +1,40 @@
+{
+  "id": "gen-synthetic-0061",
+  "model": "google/gemini-3.5-flash-lite-20260721",
+  "object": "chat.completion",
+  "created": 1796000000,
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "native_finish_reason": "STOP",
+      "message": {
+        "role": "assistant",
+        "content": "{\"summary\": \"A café with a flat white, its name on the sign.\", \"category\": \"specialty coffee shop\", \"tags\": [\"flat white\"], \"entities\": [{\"name\": \"Example Roasters\", \"area_hint\": \"Kadıköy\", \"cuisine\": \"coffee\"}]}"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 4120,
+    "completion_tokens": 61,
+    "total_tokens": 4181,
+    "cost": 0.0013885
+  },
+  "openrouter_metadata": {
+    "requested": "google/gemini-3.5-flash-lite",
+    "strategy": "direct",
+    "summary": "available=1, selected=Google AI Studio",
+    "attempt": 1,
+    "is_byok": false,
+    "endpoints": {
+      "total": 1,
+      "available": [
+        {
+          "provider": "Google AI Studio",
+          "model": "google/gemini-3.5-flash-lite-20260721",
+          "selected": true
+        }
+      ]
+    }
+  }
+}

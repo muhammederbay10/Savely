@@ -1,0 +1,131 @@
+{
+  "$defs": {
+    "ExpectedAnswer": {
+      "additionalProperties": false,
+      "description": "What a correct answer says about a post.\n\nAttributes:\n    type: The built-in type a correct answer picks, or \"none\" for a post\n        without one.\n    category: Accepted wordings of the open category, e.g. \"restaurant\".\n    name: Accepted wordings of the named thing (venue, title, team,\n        player), or \"none\" when the post shows none.\n    area: Accepted wordings of where it is, or \"none\".\n    notes: Free text for the person reading the report.",
+      "properties": {
+        "type": {
+          "minLength": 1,
+          "title": "Type",
+          "type": "string"
+        },
+        "category": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Category",
+          "type": "array"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "const": "none",
+              "type": "string"
+            },
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Name"
+        },
+        "area": {
+          "anyOf": [
+            {
+              "const": "none",
+              "type": "string"
+            },
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Area"
+        },
+        "notes": {
+          "default": "",
+          "title": "Notes",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "category",
+        "name",
+        "area"
+      ],
+      "title": "ExpectedAnswer",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One labelled save: its media, the text production reads, and the expected answer.\n\nAttributes:\n    id: A short label of your choice, shown in the report. Not a real post id.\n    media_path: Absolute path of the stored MP4 or JPEG, outside the repository.\n    caption: The post's caption, if any.\n    transcript: What speech-to-text heard, if anything.\n    collection: The collection hint, if any.\n    expected: What a correct answer says.",
+  "properties": {
+    "id": {
+      "minLength": 1,
+      "title": "Id",
+      "type": "string"
+    },
+    "media_path": {
+      "format": "path",
+      "title": "Media Path",
+      "type": "string"
+    },
+    "caption": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Caption"
+    },
+    "transcript": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Transcript"
+    },
+    "collection": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Collection"
+    },
+    "expected": {
+      "$ref": "#/$defs/ExpectedAnswer"
+    }
+  },
+  "required": [
+    "id",
+    "media_path",
+    "caption",
+    "transcript",
+    "expected"
+  ],
+  "title": "VideoCase",
+  "type": "object"
+}

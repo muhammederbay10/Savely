@@ -1,0 +1,1 @@
+{"id": "cafe-sign-only", "media_path": "/path/outside/the/repo/media/cafe-sign-only.mp4", "caption": "the best flat white in town", "transcript": null, "collection": "Food", "expected": {"type": "place", "category": ["cafe", "coffee shop"], "name": ["Example Roasters"], "area": ["Kadıköy", "Kadikoy"], "notes": "invented example; the name is only on the sign"}}

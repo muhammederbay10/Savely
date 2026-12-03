@@ -386,7 +386,7 @@ The API settings are defined in [`app/config/`](../app/config/): `Settings` for 
 
 ## DM replies
 
-[`app/agent/replies/messenger.py`](../app/agent/replies/messenger.py) sends the bot's DMs through the Instagram Send API, and [`app/agent/replies/templates.py`](../app/agent/replies/templates.py) holds the save flow's fixed wording (decision records [0004](decisions/0004-reply-to-saved-reels.md), [0011](decisions/0011-dm-replies.md) and [0020](decisions/0020-model-authored-chat-wording.md)). The indexing pipeline sends the save confirmation with them. A chat answer has no fixed wording: the response agent writes it in the user's language, and its result lines ([`app/agent/replies/answers.py`](../app/agent/replies/answers.py)) hold only values from the tools.
+[`app/agent/replies/messenger.py`](../app/agent/replies/messenger.py) sends the bot's DMs through the Instagram Send API, and [`app/agent/replies/templates.py`](../app/agent/replies/templates.py) holds the save flow's layout and fixed wording (decision records [0004](decisions/0004-reply-to-saved-reels.md), [0011](decisions/0011-dm-replies.md), [0020](decisions/0020-model-authored-chat-wording.md) and [0021](decisions/0021-model-written-save-notes.md)). The indexing pipeline sends the save note with them: the text model writes the note with the extraction, and `save_note(note, collection)` adds the collection the user typed, after a 📁 mark. A chat answer has no fixed wording: the response agent writes it in the user's language, and its result lines ([`app/agent/replies/answers.py`](../app/agent/replies/answers.py)) hold only values from the tools.
 
 ```python
 import httpx
@@ -413,7 +413,7 @@ async with httpx.AsyncClient() as http_client:
   - otherwise the built-in English or Turkish wording, chosen by the primary subtag (`tr-TR` → Turkish);
   - otherwise `ReplyWordingUnavailableError`. Nothing falls back to English silently.
 
-  For other languages the caller supplies the wording; `has_built_in_wording(language)` tells it when it must. (The response agent no longer translates it: since record 0020 a chat answer uses no `ReplyWording` at all.) Supplied wording is validated when it is built: every field non-empty, and exactly the placeholders listed on `ReplyWording`, as bare names such as `{item}`. A format spec (`{item:.0}`), a conversion (`{item!r}`), an index or an attribute is refused, so a caller's value is always shown whole. Names, open categories, option labels, count labels and other values are shown exactly as passed in.
+  For other languages the caller supplies the wording; `has_built_in_wording(language)` tells it when it must. (The response agent no longer translates it: since record 0020 a chat answer uses no `ReplyWording` at all.) Supplied wording is validated when it is built: every field non-empty, and exactly the placeholders listed on `ReplyWording`, as bare names such as `{collection}`. A format spec (`{collection:.0}`), a conversion (`{collection!r}`), an index or an attribute is refused, so a caller's value is always shown whole. Names, open categories, option labels, count labels and other values are shown exactly as passed in.
 - **Logs** hold the kind of message, the attempt, the HTTP status and Meta's error code, never the recipient, a message id, the text or the token.
 
 ## Logging
@@ -435,16 +435,84 @@ What the logging setup does for you:
 - There is no access log. Uvicorn's access records hold the client's address and the full query string, so they are switched off. To see a request in the logs, log it from the application code, without personal data.
 - The API is started with `--ws none`. It has no WebSocket endpoints, and uvicorn would otherwise log the address and query string of every WebSocket handshake.
 
+### Timing
+
+Both workers log how long each part of their work took (SAV-40), so a slow save or answer can be broken down. Each timing record is one JSON line at `INFO`, written by `app.logging_config.timed()` when the part ends. It holds ids, names, counts, `duration_ms` and `outcome`, and never a caption, transcript, question, reply, tool argument or result, media link or token. Durations come from a monotonic clock, in milliseconds with one decimal. Timing changes no behaviour. Classify and speech-to-text run at the same time (SAV-65), so their records come in the order they end.
+
+**Every timing record has:**
+
+| Field | Meaning |
+|---|---|
+| `message` | Which kind of record it is (tables below) |
+| `duration_ms` | How long the part took |
+| `outcome` | `ok`, or what the part set itself (below). An error that escaped the part is `error`, and a cancellation (the run's deadline, a shutdown) is `cancelled`, unless the part had set an outcome first |
+| `error` | The class name of the error that escaped the part, such as `ModelUnavailableError`. Never its message |
+
+**Indexing** (`python -m app.pipeline.worker`). Every record of a job also has `saved_item_id` and `job_try`.
+
+| Message | One per | Extra fields and outcomes |
+|---|---|---|
+| `indexing_job_started` | run of a job | `queue_wait_ms`: from when the run was due (after a retry, from the end of its delay) to its start. `since_queued_ms`: from when the job was first queued, earlier runs and their delays included. No `duration_ms` |
+| `indexing_run_timed` | run | outcome `indexed`, `gone`, `not_pending`, `failed` (also out of credits, and the last try), or `retry` (with `error: RetryLaterError`) |
+| `indexing_step_timed` | part of a run, in the order they end: `start`, `fetch`, `read_post`, `classify` and `transcribe` (at the same time, either first), `extract`, `normalize`, `embed`, `finish`, `confirm` | `step`. Outcome `done`, or `reused` for a step an earlier run finished. `start` (reading the payload and the item, reserving a try) ends `gone`, `not_pending` or `failed` when the run stops there, and has `since_received_ms`: from the user's share, as the platform dated it, to the end of the start. `fetch` has `media_kind`, `unavailable_reason`, `has_audio`, `media_duration_seconds`. `classify` has `type`. `transcribe` has `speech_outcome` and ends `failed` when speech-to-text failed without failing the save. `extract` has `escalation` (`not_needed`, `no_media`, `found`, `not_found`). `confirm` ends `done` with `since_received_ms` to the end of the confirmation (share to "Saved as" note) only when the note was delivered; otherwise it ends `failed`, `outside_reply_window` or `skipped`, with `reason` (the error's class name, or `no_recipient`), and no `since_received_ms`, so the wait counts delivered notes only |
+| `indexing_phase_timed` | part of `fetch` | `step: fetch`, `phase`: `download` (ends with the unavailable reason when the link was refused, too large or not media), `probe`, `video_copy`, `still`, `store` (with `file`) |
+| `model_call_timed` | model call | `step`, `role` (`classifier`, `transcriber`, `text`, `escalation`, `embedder`), `operation`, `model` (the model that answered). `questions` for a decision, `texts` for an embedding, `attempts` for speech-to-text (2 when the fallback ran), `finish_reason` and `tool_calls` for a reply. The escalation is the `escalation` call inside `extract`; normalization's calls are the `classifier` and `embedder` calls inside `normalize` |
+
+The time a step spent outside its model calls (reading the media, extracting the audio with ffmpeg, writing to Postgres) is the step's `duration_ms` minus its model calls'. Recording a failure is part of the run, not of a step.
+
+**Chat** (`python -m app.agent.worker`). Every record of a try also has `chat_run_id`, a random id made for that try, and `job_try`. No id of the user, the message or an item is logged, and no text.
+
+| Message | One per | Extra fields and outcomes |
+|---|---|---|
+| `chat_job_started` | try of a job | `queue_wait_ms` and `since_queued_ms`, as for indexing. No `duration_ms` |
+| `chat_run_timed` | try | outcome: the `ChatOutcome` (`answered`, `already_sent`, `failed`, …) or `retry` |
+| `chat_phase_timed` | part of a try | `phase`: `prepare` (reading the message, memory and profile, and the route's decision; outcome `answer`, `collection_hint`, `store_only` or a `ChatOutcome` that ends the try), `agent` (the whole agent run), `send` and `store`. A `send` has `kind` (`answer`, `collection_confirmation`, `deletion_done`, `error_message`), `results` and `complete`. One that delivered every message has `since_received_ms` from when the user sent the text; one stopped by the closed reply window ends `incomplete` without it, so the wait counts complete sends only |
+| `agent_step_timed` | text-model call of the agent | `step` (the loop's step), `kind` (`tool_step`, `answer_step`), `tool_calls`. Outcome `tool_calls`, `reply`, or `error`: `SchemaOutputError` is an answer cut off at the output limit, which the agent asks for again |
+| `agent_tool_timed` | tool call | `tool`: the tool's name, `unknown_tool` for a name the model made up (it may hold private text), or the toolbox's own `begin_turn` and `result_cards`. `offered_items` (a count) for a model's tool call. Outcome `error` also when the tool returned an error to the model (a bad argument, an unknown item or tool); its text is never logged |
+| `model_call_timed` | model call | as for indexing, with `phase` (and `tool` inside a tool call) instead of `step`. The agent's own text-model calls appear here too (`role: text`), next to their `agent_step_timed` record |
+
+#### Measure locally
+
+The baseline and the after numbers are measured by Muhammed and Claude on the real models, outside the agent worktrees (SAV-22). Every model call costs money, so this is never run by an agent or in CI. Logs and the summary stay outside Git: they hold item ids and timings, and the reels and questions themselves are private.
+
+1. In the checkout to measure, note the commit and the models: `git rev-parse HEAD`, and `DECISION_MODEL`, `TEXT_MODEL`, `TEXT_MODEL_PROVIDER`, `ESCALATION_MODEL`, `TRANSCRIPTION_MODEL`, `TRANSCRIPTION_FALLBACK_MODEL` and `EMBEDDING_MODEL` from `.env`. Keep `LOG_LEVEL=INFO` or lower.
+2. Start everything as usual (`docker compose up --build --detach --wait` and the tunnel, see [Instagram webhook](#instagram-webhook)), then note the start: `SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)`.
+3. Share at least 10 reels to the bot, **one at a time**: wait for each "Saved as" note before the next, so no save waits behind another. Then send at least 10 questions, one at a time, each after the last answer. Note each case's kind and language.
+4. Save the workers' logs outside the repo:
+   ```bash
+   mkdir -p ~/savedagent-timing/<label>
+   docker compose logs --no-log-prefix --since "$SINCE" worker > ~/savedagent-timing/<label>/worker.jsonl
+   docker compose logs --no-log-prefix --since "$SINCE" chat_worker > ~/savedagent-timing/<label>/chat_worker.jsonl
+   ```
+5. Summarize them; this reads the files only:
+   ```bash
+   python -m scripts.timing_summary ~/savedagent-timing/<label>/*.jsonl
+   ```
+   It prints one markdown table per timed part: the count, the median and the slowest in milliseconds, and every outcome other than success. "Indexing: share to saved note" (the `confirm` row) is the time the user waits for the note, over delivered notes only; "Chat: text to answer" (the `send / answer` row) is the time they wait for an answer, over complete sends only. Notes and answers that didn't arrive are counted under "Other outcomes" of the `confirm` step and the `send / answer` phase. "Model calls" counts the calls per step and role, for the before/after call counts.
+6. Post on the ticket: the commit, the models and provider, how many cases of which kind and language, the summary's medians and slowest, and the failures. Not the reels, the questions or the logs.
+
+For an after table, repeat the same cases with the same models and settings. If the commit or a model changed in between in a way that affects the comparison, measure the baseline again on the same setup and say so.
+
+**A speed change** (such as SAV-65) must also save the same things, and both passes must start from the same database: the vocabulary is shared, so a second pass on top of the first finds the first pass's values as exact hits and makes fewer model calls. Before the first pass, dump the database outside the repo (`docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > ~/savedagent-timing/start.dump`), and restore that dump before the second (`pg_restore --clean`), or run each pass on its own copy. Restoring replaces the local database, so do it only on one you can lose. After each pass, keep what the saves became and what they cost, outside the repo:
+
+```bash
+QUERY="SELECT created_at, status, type, category, tags, fields, summary FROM saved_item WHERE created_at >= '$SINCE' ORDER BY created_at"
+docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -A -F "|"' <<< "$QUERY" > ~/savedagent-timing/<label>/saves.txt
+grep '"saved_item_indexed"' ~/savedagent-timing/<label>/worker.jsonl > ~/savedagent-timing/<label>/costs.jsonl
+```
+
+Compare `saves.txt` of the two passes line by line: the type, category, tags, fields and summary of each case should match. The text model's wording can vary between any two runs, so tell a difference caused by the change (another value for the same wording, a value matched in one pass and new in the other) from ordinary model variation, and note which. `costs.jsonl` gives each save's `cost_usd`, `model_calls` and `escalated`; post the totals and the medians, not the lines.
+
 ## Indexing pipeline
 
 Every saved item is understood once, when it is saved (`docs/ARCHITECTURE.md` §3.3, decision record [0012](decisions/0012-indexing-pipeline.md)). The webhook queues one `index_saved_item` job per item, and the worker runs these steps:
 
 1. **Fetch:** download the media from the link the platform sent and keep a 360p copy, a still picture, or a smaller image. A reel shared by DM comes without a file, so it is indexed from its caption only. Nothing is ever read from a post's page.
 2. **Classify:** one decision-model call on the media, the caption and the collection hint: the built-in type (or none of them), and whether the post lists several things.
-3. **Speech-to-text:** ffprobe decides. A file without an audio track has no speech. A file with one is always transcribed, by the default model and then the fallback. A final transcript with fewer than `TRANSCRIPT_MIN_SPEECH_CHARACTERS` letters and digits counts as no speech; letters of every script count, and so do digits and the marks that combine with letters, while spaces, punctuation and symbols such as ♪ don't. A model that fails is never taken as silence. If both models fail, or the default hears nothing and the fallback fails, the `transcribe` step is recorded as `failed` (with `outcome: failed` and the error) and the save **goes on without a transcript**, as for a reel with no speech; a successful empty or near-empty answer is recorded as `done` with `outcome: no_speech` instead. Out of credits (HTTP 402) is not a failed transcription: see below.
-4. **Extract:** the text model fills in the type's schema. When a type needs an entity and none was named, the escalation model watches the media.
-5. **Normalize:** open values (category, tags, cuisine, subject…) go through the shared vocabulary: exact hit, privacy gate, then match-or-new (§3.4).
-6. **Embed** the summary and transcript, mark the item `done`, and **confirm** by DM how it was saved, in the user's language, or in English while it isn't known.
+3. **Speech-to-text**, at the same time as classify (SAV-65, record [0022](decisions/0022-concurrent-indexing-steps.md)): both need only the fetched media. Each records its own result; if one fails in a way that may pass later, the other finishes first and the next run reuses it, while out of credits, a deleted user, the last try or the deadline stops both. Whether to transcribe, ffprobe decides: a file without an audio track has no speech. A file with one is always transcribed, by the default model and then the fallback. A final transcript with fewer than `TRANSCRIPT_MIN_SPEECH_CHARACTERS` letters and digits counts as no speech; letters of every script count, and so do digits and the marks that combine with letters, while spaces, punctuation and symbols such as ♪ don't. A model that fails is never taken as silence. If both models fail, or the default hears nothing and the fallback fails, the `transcribe` step is recorded as `failed` (with `outcome: failed` and the error) and the save **goes on without a transcript**, as for a reel with no speech; a successful empty or near-empty answer is recorded as `done` with `outcome: no_speech` instead. Out of credits (HTTP 402) is not a failed transcription: see below.
+4. **Extract:** the text model fills in the type's schema and, in the same call, the **save note**: one short line in the user's language saying what was saved ("Saved: White Pizza, a pizza place in Maslak"), from the post's own facts (decision record [0021](decisions/0021-model-written-save-notes.md)). When a type needs an entity and none was named, the escalation model watches the media.
+5. **Normalize:** open values (category, tags, cuisine, subject…) go through the shared vocabulary: exact hit, privacy gate, then match-or-new (§3.4). The values' model calls run at the same time, at most `VOCAB_NORMALIZE_CONCURRENCY` at once, with one embedding call for all of them; a field's values keep their order, so the results are those of one value at a time.
+6. **Embed** the summary and transcript, mark the item `done`, and **confirm**: send the save note by DM, with the collection the user typed for the post, if any ("… · 📁 Food"). It is in the language the user last wrote in, or English until they have written anything. If the model wrote no usable note, a short English "Saved" goes out instead, and `save_note_fallback` logs why (`missing`, `empty` or `too_long`), never the note.
 
 Each step's result is kept in `enrichment_run`, so a job that runs again continues where it stopped. A run that can't read its payload or item, or that passes `INDEXING_RUN_DEADLINE_SECONDS`, runs again too, and an ffmpeg or ffprobe run it was waiting for is stopped and reaped first. That deadline starts before the payload is read, so a slow start (for example, the user's row locked by "delete my data") uses the same budget as the steps. An item gets `INDEXING_MAX_TRIES` runs in all, a hard cap counted on the item across requeues and checked before each run starts; the last marks it `failed` as well as it can. **Out of credits is never retried** (SAV-47): a `ModelCreditsError` (HTTP 402) from any model, including either speech-to-text model, is recorded on its step and marks the item `failed` on the run it happened in, whatever tries are left. The fallback speech model is not asked after the default's 402, the job is not run again, and the worker logs one error line, `saved_item_indexing_out_of_credits`, with the step, operation and model only. A run after a later step failed asks speech-to-text again if it had failed, because only finished steps are skipped. Whatever a job couldn't write, the **stuck-item sweeper** repairs: an arq cron in the worker that, every `INDEXING_SWEEP_INTERVAL_SECONDS`, finds items still `pending` or `enriching` that no job has worked on for `INDEXING_STALE_AFTER_SECONDS`, and queues each again (tries left, payload still there) or marks it `failed`. An item marked `failed` that has a collection the user named gets one "Saved to …" message, from the indexer or the sweeper, whichever failed it (see [Collection names after a share](#collection-names-after-a-share)). It reads Postgres only, takes each owner's row lock with `SKIP LOCKED`, and is safe with several workers. The worker reads only the indexing queue; chat jobs wait in theirs. Logs hold, for each item, its type, whether it was escalated, and the cost of its model calls.
 
@@ -477,6 +545,7 @@ The worker reads `Settings`, `ModelSettings`, `MessengerSettings` and `PipelineS
 | `VOCAB_ALIAS_MIN_PROBABILITY`, `VOCAB_ALIAS_MIN_USERS` | A candidate alias is verified after matches this confident from this many different users |
 | `VOCAB_MAX_VALUE_LENGTH`, `VOCAB_PHONE_MIN_DIGITS` | Longer wording, or wording with a phone-like run of this many digits, never enters the vocabulary |
 | `VOCAB_MATCH_CANDIDATES` | How many nearby values the decision model chooses from |
+| `VOCAB_NORMALIZE_CONCURRENCY` | How many open values of one item are normalized at the same time (exact hit, privacy gate, match-or-new); each uses a database connection only while it reads or writes |
 | `INDEXING_CONCURRENCY` | Jobs one worker runs at once; a bulk import fans out over every slot of every worker |
 | `INDEXING_MAX_TRIES`, `INDEXING_RETRY_DELAY_SECONDS` | Runs of one job, and the wait before the next run, multiplied by the run's number |
 | `INDEXING_RUN_DEADLINE_SECONDS` | How long one run may take, from before it reads the payload to the end of its last step. A run that passes it stops itself, records where it was, and runs again; the last try marks the item `failed` |
@@ -489,14 +558,14 @@ The worker reads `Settings`, `ModelSettings`, `MessengerSettings` and `PipelineS
 
 ## Models
 
-Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7); how the clients work is in [0010](decisions/0010-model-clients.md).
+Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7), and the escalation model's in [0022](decisions/0022-video-model.md) (SAV-61); how the clients work is in [0010](decisions/0010-model-clients.md).
 
 | Interface | Role | Model (setting) | Endpoint |
 |---|---|---|---|
 | `Classifier.decide` | Fixed decisions: typed questions answered with probabilities | `google/gemini-decision-1` (`DECISION_MODEL`) | `POST /api/alpha/decisions`, its own contract, not chat completions |
 | `Transcriber.transcribe` | Speech-to-text | `microsoft/mai-transcribe-2` (`TRANSCRIPTION_MODEL`), then `openai/gpt-transcribe` (`TRANSCRIPTION_FALLBACK_MODEL`) | `POST /api/v1/audio/transcriptions` |
 | `Generator.generate` | Extraction and the response agent: text, JSON that follows a schema, tool calls | `deepseek/deepseek-v4.1-flash` (`TEXT_MODEL`), pinned to one provider | `POST /api/v1/chat/completions` |
-| `Generator.generate` | Escalation: watch the video when the text gave no entity | `google/gemini-2.5-flash` (`ESCALATION_MODEL`) | `POST /api/v1/chat/completions`, with the video inline |
+| `Generator.generate` | Escalation: watch the video when the text gave no entity | `google/gemini-3.5-flash-lite` (`ESCALATION_MODEL`) | `POST /api/v1/chat/completions`, with the video inline |
 | `Embedder.embed` | Embeddings | `openai/text-embedding-3-large` (`EMBEDDING_MODEL`) at `EMBEDDING_DIMENSION` | `POST /api/v1/embeddings` |
 
 ```python
@@ -581,7 +650,7 @@ The model clients read these variables through `ModelSettings` in [`app/config/m
 | `TEXT_MODEL`, `TEXT_TIMEOUT_SECONDS` | Text model id (`deepseek/deepseek-v4.1-flash`, undated: see [dated model ids](#the-deepseek-provider-pin)) and the time limit of one request, which also bounds the model-record read |
 | `TEXT_MODEL_PROVIDER` | The one provider endpoint that may serve the text model, as an OpenRouter slug (`coreweave/fp8`). Must be hosted outside China. See [The DeepSeek provider pin](#the-deepseek-provider-pin) |
 | `TEXT_MODEL_PROVIDER_NAME` | The name OpenRouter reports for that provider in a reply's routing metadata (`CoreWeave`). A reply not proven to come from it is discarded |
-| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-2.5-flash`) and the time limit of one request |
+| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-3.5-flash-lite`, chosen in record 0022) and the time limit of one request |
 | `TRANSCRIPTION_MODEL`, `TRANSCRIPTION_RESPONSE_FORMAT` | Default speech-to-text model (`microsoft/mai-transcribe-2`) and its response format: `verbose_json` (with language and timestamps) or `json` |
 | `TRANSCRIPTION_FALLBACK_MODEL`, `TRANSCRIPTION_FALLBACK_RESPONSE_FORMAT` | The model asked when the default fails or returns no words (`openai/gpt-transcribe`, which only accepts `json`) |
 | `TRANSCRIPTION_TIMEOUT_SECONDS` | Time limit of one transcription request, for either model |
@@ -649,6 +718,24 @@ LIVE_MODEL_TESTS=1 pytest tests/live/test_place_extraction_live.py -v --log-cli-
 ```
 
 Each case logs an `unnamed_place_case` or `named_place_case` line with the names and hints the model wrote. Post the tested SHA, the text model (`TEXT_MODEL`), the passed cases out of nine per language, and every failure line on SAV-49.
+
+### Live save-note check
+
+`tests/live/test_save_note_live.py` checks what the **real text model** writes as the save note (SAV-45, decision record [0021](decisions/0021-model-written-save-notes.md)). It runs the production extract step on seven invented posts: a place with a name and an area (English user), a place without an area (Arabic user), a movie (German user), a study tip from speech (Turkish user), a post with no built-in type (Japanese user), a list of cafés (a user who hasn't written yet, so English), and a Turkish post for a Spanish user. Each has the collection hint "Test collection", which the note must not repeat. It needs no database, sends no DM and makes one text-model call per case; a run costs about a cent.
+
+It fails a case when the model wrote no note, the note has a line break or doesn't fit a DM, it repeats the collection hint, or an Arabic or Japanese note is not in that script. A person reads the rest from the `save_note_case` log lines: does each note describe the post in plain words, name only what the post says, never add an area it doesn't give (the Arabic case has none), avoid a category label, and use the user's language whatever the post's?
+
+Like the other live checks, it is opt-in, never runs in CI (it is skipped whenever `CI` is set, before any client is built; `tests/live/test_save_note_live_gate.py` checks this offline) and is skipped without the live switch and the key. The owner runs it locally, never in an agent's worktree, in the main checkout (the one with `.env`) at the reviewed head:
+
+```bash
+git switch --detach <SAV-45 head SHA>   # switch back to your branch afterwards
+set -a; source .env; set +a             # needs the model and pipeline settings
+LIVE_MODEL_TESTS=1 pytest tests/live/test_save_note_live.py -v --log-cli-level=INFO
+```
+
+Then check real reels end to end (the ticket asks for at least five, of different kinds): run the stack and the workers at the same head, share real reels to the bot by DM (a place that names its area, a place that doesn't, a movie, a study tip, something else), from an account that has written to the bot in a language other than English, and once with a collection name typed right after a share. Each note should describe the reel, name no area the reel doesn't say, mention no collection except the one typed (after 📁), and be in that language. `enrichment_run`'s `confirm` output shows `language`, `language_choice` and `note_problem` for each.
+
+Post on SAV-45: the tested SHA, `TEXT_MODEL` and its provider, each live case's note (they are invented posts), and for the real reels each note with its kind and language; never a private caption or the user's messages.
 
 ## Content types
 
@@ -911,7 +998,7 @@ A user may name a collection right after sharing a post ("Food", "for my Movies 
 
 - **Once:** the decision is written to the text's receipt under the user's row lock, together with the collection. A retried job, an overlapping one or a repeated webhook follows the receipt and never asks again; for a hint it sets the collection again first, in case the write that decided it rolled back.
 - **Time to answer:** the decision gets at most `COLLECTION_HINT_DECISION_TIMEOUT_SECONDS`, the provider's retries included, and at most half of `CHAT_RUN_DEADLINE_SECONDS`. A stalled decision model makes the text chat, kept in the receipt, and the response agent answers it in the rest of the run.
-- **Confirmation:** the indexer reads the item's collection and marks its save confirmation `started` in `enrichment_run` under the same lock, then sends. A collection set before that is in the save confirmation ("Saved as café · in Food"). One set after it gets one short message from the chat worker ("Saved to Food", "Food koleksiyonuna kaydedildi"), in the user's language (English while unknown), sent once: a later try finds the reply mark and sends nothing.
+- **Confirmation:** the indexer reads the item's collection and marks its save confirmation `started` in `enrichment_run` under the same lock, then sends. A collection set before that is in the save note ("Saved: Kronotrop, a café in Bebek · 📁 Food"). One set after it gets one short message from the chat worker ("Saved to Food", "Food koleksiyonuna kaydedildi"), in the user's language (English while unknown), sent once: a later try finds the reply mark and sends nothing.
 - **Failed indexing:** an item whose indexing failed for good gets no save confirmation. If it failed before the label, the chat worker sends "Saved to Food". If the label came first, whatever marks the item `failed` (the indexer's last try, an item whose tries are spent, or the stuck-item sweeper) marks the confirm step `started` in the same transaction and sends it after the commit (`collection_acknowledged_after_failure`), holding the user's row `FOR KEY SHARE` like an answer does: a user deleted after the claim gets nothing (`collection_acknowledgment_dropped`), "delete my data" waits for a send in progress, and the webhook doesn't. The item's confirm-step row is locked during the send, so an overlapping send of the same claim sends nothing. Both decide under the user's row lock from the same mark, so the user gets it once. A retried failure isn't final: if indexing recovers, the save confirmation names the collection.
 - **Logs:** `text_route_decided` has the route, the reason (`above_threshold`, `below_threshold`, `unanswered`, `decision_failed`, `item_labelled`), the probability and the prompts version, never the text.
 
@@ -922,7 +1009,7 @@ app/
   main.py             # FastAPI app factory and GET /health
   config/             # settings from environment variables, one module per group:
                       # base (the API's Settings), models, messenger, pipeline, retrieval, agent, chat
-  logging_config.py   # JSON logging setup
+  logging_config.py   # JSON logging setup, and timing records (`timed`, `log_context`)
   adapters/
     base.py           # CaptureEvent and ChatMessage: what every adapter outputs
     instagram.py      # signature check, webhook parsing → CaptureEvent / ChatMessage
@@ -940,7 +1027,7 @@ app/
     vocabulary/       # open values, normalization and the shared vocabulary
     recovery/         # per-item run state and the stuck-item sweeper
   types/              # content-type registry: one module per built-in type
-  models/             # model interfaces, errors, factory and fakes (see "Models")
+  models/             # model interfaces, errors, factory, fakes and timing wrappers (see "Models")
     openrouter/       # the shared HTTP transport, routing checks, JSON helpers
     clients/          # one client per model role
   agent/
@@ -976,6 +1063,7 @@ app/
 alembic.ini           # Alembic configuration
 scripts/spikes/       # reproducible experiments behind decision records (see its README)
 scripts/ci/           # helpers the CI workflows run: the mutation report, a pull request's head
+scripts/timing_summary.py # summarizes the workers' timing records (see "Timing")
 tests/                # pytest suite, in folders that mirror app/
 docker/postgres/      # Postgres 16 image with PostGIS and pgvector
 docker-compose.yml    # local stack: db, redis, api, worker, chat_worker

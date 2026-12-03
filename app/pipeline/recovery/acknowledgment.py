@@ -1,7 +1,7 @@
 """Confirms a named collection when the item's indexing fails for good (decision record 0018).
 
 A collection the user named before the save confirmation started is left to
-that confirmation ("Saved as café · in Food"). An item whose indexing fails
+that save note ("Saved: Kronotrop, a café · 📁 Food"). An item whose indexing fails
 for good never gets one, so whatever marks it `failed` (the indexer, or the
 stuck-item sweeper) confirms the collection itself, once, in the user's
 language: "Saved to Food", as a reply that quotes the item's reel (SAV-41).
