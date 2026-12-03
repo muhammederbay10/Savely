@@ -5,11 +5,12 @@ describe the same tables for queries, and `tests/db/test_migrations.py` fails wh
 the two drift apart.
 
 Deleting a `user` row deletes everything that belongs to that user: platform
-accounts, saved items (with their raw wording, entity links and enrichment
-runs), entity statuses and conversation messages. Four tables are shared by all
-users, have no reference to a user and stay: `entity`, `entity_availability`,
-`vocabulary` and `vocabulary_alias`. Use `app.db.deletion.delete_user_data` for
-"delete my data": it also lowers the vocabulary's item counts.
+accounts, the web identity, saved items (with their raw wording, entity links
+and enrichment runs), entity statuses and conversation messages. Four tables
+are shared by all users, have no reference to a user and stay: `entity`,
+`entity_availability`, `vocabulary` and `vocabulary_alias`. Use
+`app.db.deletion.delete_user_data` for "delete my data": it also lowers the
+vocabulary's item counts.
 """
 
 import uuid
@@ -94,6 +95,28 @@ class AliasStatus(StrEnum):
     CANDIDATE = "candidate"
     VERIFIED = "verified"
     REJECTED = "rejected"
+
+
+class PairingStatus(StrEnum):
+    """Where a request to pair an Instagram account with an email is (decision record 0023).
+
+    The website opens a request with a code. The first sender who sends the code
+    to the bot claims it. Once both sides confirm, it is linked. Either side can
+    cancel it, and an unused request expires.
+    """
+
+    OPEN = "open"
+    CLAIMED = "claimed"
+    LINKED = "linked"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+
+
+class ProviderDeletionReason(StrEnum):
+    """Why an auth provider's account waits to be deleted (decision record 0023)."""
+
+    ERASED = "erased"  # Its Savely user asked to delete their data.
+    NEVER_LINKED = "never_linked"  # It verified an email but never finished a link.
 
 
 def _one_of(column_name: str, values: type[StrEnum]) -> str:
@@ -364,6 +387,99 @@ class ConversationMessage(Base):
     role: Mapped[str] = mapped_column(Text)
     content: Mapped[str] = mapped_column(Text)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WebIdentity(Base):
+    """The auth provider's account that a user signed up with (decision record 0023).
+
+    One per user, and one user per provider account, so an email links to one
+    Savely user only. The email itself stays with the provider: Savely keeps
+    only the provider's id for the account. Deleted with its user.
+    """
+
+    __tablename__ = "web_identity"
+    __table_args__ = (
+        UniqueConstraint("user_id"),
+        UniqueConstraint("provider", "provider_user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=_GENERATED_UUID
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id", ondelete=_DELETE_WITH_PARENT))
+    provider: Mapped[str] = mapped_column(Text)
+    provider_user_id: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PairingRequest(Base):
+    """A request to pair one Instagram account with one verified email (decision record 0023).
+
+    It belongs to no Savely user until it is linked, so it has no `user_id`: the
+    website opens it for the auth provider's account, and a sender claims it by
+    sending its code to the bot. Only digests of the code and of the browser
+    session are kept, and only the masked email. "Delete my data" deletes the
+    requests claimed by the user's platform accounts.
+    """
+
+    __tablename__ = "pairing_request"
+    __table_args__ = (
+        CheckConstraint(_one_of("status", PairingStatus), name="status_is_known"),
+        # A claim names both the platform and the sender, or neither.
+        CheckConstraint(
+            "(claimed_platform IS NULL) = (claimed_platform_user_id IS NULL)",
+            name="claim_is_whole",
+        ),
+        UniqueConstraint("code_digest"),
+        Index(
+            "ix_pairing_request_claimed_platform_claimed_platform_user_id",
+            "claimed_platform",
+            "claimed_platform_user_id",
+        ),
+        Index("ix_pairing_request_expires_at", "expires_at"),
+        Index("ix_pairing_request_provider_user_id", "provider_user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=_GENERATED_UUID
+    )
+    provider_user_id: Mapped[str] = mapped_column(Text)
+    browser_session_digest: Mapped[str] = mapped_column(Text)
+    code_digest: Mapped[str] = mapped_column(Text)
+    email_masked: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=PairingStatus.OPEN)
+    claimed_platform: Mapped[str | None] = mapped_column(Text)
+    claimed_platform_user_id: Mapped[str | None] = mapped_column(Text)
+    claimed_handle: Mapped[str | None] = mapped_column(Text)
+    instagram_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    web_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ProviderAccountDeletion(Base):
+    """An auth provider's account that Savely still has to delete there (decision record 0023).
+
+    Only the provider's id for the account is kept, never an email. A row is
+    written in the same transaction as "delete my data" (`erased`, due at
+    once), or when the website emails a sign-in code (`never_linked`, due
+    `UNLINKED_WEB_ACCOUNT_TTL_SECONDS` later; a new code or pairing request
+    moves it later). The signup cleanup deletes due accounts at the provider
+    and then the row; an account that is linked by then is kept.
+    """
+
+    __tablename__ = "provider_account_deletion"
+    __table_args__ = (
+        CheckConstraint(_one_of("reason", ProviderDeletionReason), name="reason_is_known"),
+        Index("ix_provider_account_deletion_delete_after", "delete_after"),
+    )
+
+    provider: Mapped[str] = mapped_column(Text, primary_key=True)
+    provider_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    reason: Mapped[str] = mapped_column(Text)
+    delete_after: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    failed_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Vocabulary(Base):

@@ -1,0 +1,7 @@
+{
+  "status_code": 404,
+  "request_id": "request-id-test-00000000-0000-4000-8000-000000000005",
+  "error_type": "user_not_found",
+  "error_message": "User could not be found.",
+  "error_url": "https://stytch.com/docs/api/errors/404#user_not_found"
+}

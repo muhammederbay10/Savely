@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Link Instagram{% endblock %}
+{% block content %}
+{% if state == "needs_code" or state == "closed" %}
+  <h1>Link your Instagram</h1>
+  {% if state == "closed" %}<p>Your last code was cancelled or has expired.</p>{% endif %}
+  <p>Your email is confirmed. Get a code, then send it to <strong>@{{ bot_username }}</strong>
+  from your Instagram account.</p>
+  {% include "new_code_form.html" %}
+{% elif state == "waiting_for_claim" %}
+  <h1>Waiting for your message</h1>
+  <p>Send <strong>LINK</strong> and your code to <strong>@{{ bot_username }}</strong> on
+  Instagram. This page updates by itself.</p>
+  <div class="row">
+    <a class="button" href="{{ instagram_chat_url }}" target="_blank" rel="noopener noreferrer">Open Instagram chat</a>
+  </div>
+  <p>Lost the code?</p>
+  {% include "new_code_form.html" %}
+{% elif state == "needs_handle" %}
+  <h1>Almost there</h1>
+  <p>We couldn't confirm your Instagram account. Send the same <strong>LINK</strong> message
+  to <strong>@{{ bot_username }}</strong> again. This page updates by itself.</p>
+  {% include "new_code_form.html" %}
+{% elif state == "confirm" %}
+  <h1>You're linking @{{ handle }}</h1>
+  <p>Only continue if <strong>@{{ handle }}</strong> is your Instagram account. If it isn't,
+  someone else sent your code: cancel.</p>
+  <div class="row">
+    <form method="post" action="/signup/confirm">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="request_id" value="{{ request_id }}">
+      <button type="submit">Link this account</button>
+    </form>
+    <form method="post" action="/signup/cancel">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="request_id" value="{{ request_id }}">
+      <button type="submit" class="secondary">Cancel</button>
+    </form>
+  </div>
+{% elif state == "waiting_for_instagram" %}
+  <h1>One more step</h1>
+  <p>In your Instagram chat with <strong>@{{ bot_username }}</strong>, tap
+  <strong>Yes, link</strong>. This page updates by itself.</p>
+  <div class="row">
+    <a class="button" href="{{ instagram_chat_url }}" target="_blank" rel="noopener noreferrer">Open Instagram chat</a>
+    <form method="post" action="/signup/cancel">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="request_id" value="{{ request_id }}">
+      <button type="submit" class="secondary">Cancel</button>
+    </form>
+  </div>
+{% elif state == "linked" %}
+  <h1>You're all set</h1>
+  <p>{% if handle %}@{{ handle }} is{% else %}Your Instagram account is{% endif %} linked to
+  Savely. Share posts with <strong>@{{ bot_username }}</strong> to save them, and ask about
+  them any time.</p>
+  <div class="row">
+    <a class="button" href="{{ instagram_chat_url }}" target="_blank" rel="noopener noreferrer">Open Instagram chat</a>
+  </div>
+{% elif state == "email_linked" %}
+  <h1>This email is already linked</h1>
+  <p>This email is already linked to an Instagram account. Share posts with
+  <strong>@{{ bot_username }}</strong> from that account.</p>
+{% endif %}
+{% endblock %}

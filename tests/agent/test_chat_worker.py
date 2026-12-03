@@ -34,11 +34,22 @@ from app.agent.tools import (
     SEARCH_ITEMS_TOOL,
     SET_PROFILE_TOOL,
 )
-from app.agent.worker import ChatWorkerResources, answer_chat_message, build_worker
+from app.agent.worker import (
+    CLEAN_UP_SIGNUP_JOB,
+    ChatWorkerResources,
+    answer_chat_message,
+    build_worker,
+)
 from app.config.base import Settings
 from app.config.chat import ChatSettings
+from app.config.signup_cleanup import SignupCleanupSettings
 from app.db.deletion import UserDataEraser
-from app.ingestion.jobs import ANSWER_CHAT_MESSAGE_JOB, CHAT_QUEUE, chat_job_id
+from app.ingestion.jobs import (
+    ANSWER_CHAT_MESSAGE_JOB,
+    CHAT_QUEUE,
+    SEND_SIGNUP_REPLY_JOB,
+    chat_job_id,
+)
 from app.memory.session import ReplyState, Session
 from app.models.errors import ModelRequestError, ModelUnavailableError
 from tests.agent.agent_support import (
@@ -93,6 +104,14 @@ def chat_settings(**overrides: object) -> ChatSettings:
     return ChatSettings(_env_file=None, **{**values, **overrides})  # type: ignore[arg-type]
 
 
+def cleanup_settings(**overrides: object) -> SignupCleanupSettings:
+    values: dict[str, object] = {
+        "signup_cleanup_interval_seconds": 300,
+        "signup_cleanup_batch_size": 100,
+    }
+    return SignupCleanupSettings(_env_file=None, **{**values, **overrides})  # type: ignore[arg-type]
+
+
 async def no_close() -> None:
     return None
 
@@ -122,7 +141,12 @@ async def test_a_text_dm_goes_through_the_worker_to_an_answer_sent_by_the_agent(
         )
 
     worker = build_worker(
-        settings, chat_settings(), on_startup=inject, redis_pool=ingestion_redis, burst=True
+        settings,
+        chat_settings(),
+        cleanup_settings(),
+        on_startup=inject,
+        redis_pool=ingestion_redis,
+        burst=True,
     )
     try:
         # The worker borrows the fixture's Redis client, which the fixture closes.
@@ -845,7 +869,7 @@ async def test_an_answer_recorded_only_in_postgres_is_not_brought_back_after_a_d
         await chat.responder.respond(user_id, receipt, last_try=False)
     assert await count_messages(chat_stores, user_id) == 2
     eraser = UserDataEraser(chat_stores.sessions, chat_stores.outside_postgres())
-    assert await eraser.erase(user_id) == 0
+    assert (await eraser.erase(user_id)).saved_items == 0
     outage.clear()
     outcome = await chat.responder.respond(user_id, receipt, last_try=True)
 
@@ -951,7 +975,7 @@ async def test_an_answer_stored_late_is_not_brought_back_after_a_deletion(
     ):
         await chat.responder.respond(user_id, receipt, last_try=False)
     eraser = UserDataEraser(chat_stores.sessions, chat_stores.outside_postgres())
-    assert await eraser.erase(user_id) == 0
+    assert (await eraser.erase(user_id)).saved_items == 0
     outcome = await chat.responder.respond(user_id, receipt, last_try=True)
 
     assert outcome is ChatOutcome.NO_MESSAGE
@@ -1043,9 +1067,42 @@ async def test_a_retry_waits_longer_with_each_try(job_try: int) -> None:
     assert raised.value.defer_score == RETRY_DELAY_SECONDS * job_try * 1000
 
 
-def test_the_worker_reads_only_the_chat_queue(settings: Settings) -> None:
-    worker = build_worker(settings, chat_settings(chat_concurrency=7))
+def test_the_worker_reads_only_the_chat_queue_and_runs_chat_and_signup_jobs(
+    settings: Settings,
+) -> None:
+    worker = build_worker(settings, chat_settings(chat_concurrency=7), cleanup_settings())
 
     assert worker.queue_name == CHAT_QUEUE
-    assert list(worker.functions) == [ANSWER_CHAT_MESSAGE_JOB]
+    assert list(worker.functions) == [
+        ANSWER_CHAT_MESSAGE_JOB,
+        SEND_SIGNUP_REPLY_JOB,
+        CLEAN_UP_SIGNUP_JOB,
+    ]
     assert worker.max_jobs == 7
+
+
+async def test_a_signup_replys_arguments_are_not_kept_as_a_result(settings: Settings) -> None:
+    worker = build_worker(settings, chat_settings(), cleanup_settings())
+
+    # The arguments hold the sender's platform id; arq stores them with a kept result.
+    assert worker.functions[SEND_SIGNUP_REPLY_JOB].keep_result_s == 0
+
+
+def test_the_signup_cleanup_runs_on_the_configured_interval(settings: Settings) -> None:
+    worker = build_worker(
+        settings, chat_settings(), cleanup_settings(signup_cleanup_interval_seconds=600)
+    )
+
+    (cleanup,) = worker.cron_jobs
+    assert cleanup.name == CLEAN_UP_SIGNUP_JOB
+    assert cleanup.minute == set(range(0, 60, 10))
+    assert cleanup.second == {0}
+
+
+def test_with_signup_off_the_worker_runs_only_chat_answers_and_no_cleanup(
+    settings: Settings,
+) -> None:
+    worker = build_worker(settings, chat_settings(), None)
+
+    assert list(worker.functions) == [ANSWER_CHAT_MESSAGE_JOB]
+    assert worker.cron_jobs == []

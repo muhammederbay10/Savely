@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Enter your code{% endblock %}
+{% block content %}
+<h1>Check your email</h1>
+<p>We sent you a code. Enter it here.</p>
+<form method="post" action="/signup/code">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label for="code">Code</label>
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"
+         required maxlength="20">
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <button type="submit">Continue</button>
+</form>
+<p><a href="/signup">Use a different email</a></p>
+{% endblock %}

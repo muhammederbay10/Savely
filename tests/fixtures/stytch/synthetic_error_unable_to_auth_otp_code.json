@@ -1,0 +1,7 @@
+{
+  "status_code": 401,
+  "request_id": "request-id-test-00000000-0000-4000-8000-000000000003",
+  "error_type": "unable_to_auth_otp_code",
+  "error_message": "The passcode could not be authenticated because it was either already used or expired.",
+  "error_url": "https://stytch.com/docs/api/errors/401#unable_to_auth_otp_code"
+}

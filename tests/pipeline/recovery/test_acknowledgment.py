@@ -154,7 +154,8 @@ async def test_a_user_deleted_after_the_claim_gets_no_dm_and_nothing_is_recreate
 ) -> None:
     claimed = await failed_named_item(pipeline)
     acknowledger = CollectionAcknowledger(pipeline.sessions, SaveConfirmer(pipeline.messenger))
-    assert await eraser(pipeline, ingestion_redis).erase(claimed.user_id) == 1
+    erasure = await eraser(pipeline, ingestion_redis).erase(claimed.user_id)
+    assert erasure is not None and erasure.saved_items == 1
     assert await left_of(pipeline, claimed) == (0, 0, 0)
 
     await acknowledger.send(claimed)
@@ -180,7 +181,8 @@ async def test_deletion_waits_for_an_acknowledgment_being_sent_and_then_erases_e
     assert await left_of(pipeline, claimed) == (1, 1, 1)
     messenger.release.set()
     await sending
-    assert await erasing == 1
+    erasure = await erasing
+    assert erasure is not None and erasure.saved_items == 1
 
     assert [text for _, text in messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
     assert await left_of(pipeline, claimed) == (0, 0, 0)

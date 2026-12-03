@@ -30,7 +30,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ValidationError
 
-from app.adapters.base import CaptureEvent, CaptureSource, ChatMessage, MediaType, Platform
+from app.adapters.base import (
+    CaptureEvent,
+    CaptureSource,
+    ChatMessage,
+    MediaType,
+    Platform,
+    SenderMessage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +261,34 @@ def to_chat_message(text: InstagramText, user_id: UUID) -> ChatMessage:
         message_id=text.message_id,
         received_at=text.sent_at,
         quick_reply_payload=text.quick_reply_payload,
+    )
+
+
+def to_sender_message(message: InstagramMessage) -> SenderMessage:
+    """Build what the signup gate reads of a message, without the shared post.
+
+    Args:
+        message: The share or text read from the webhook.
+
+    Returns:
+        The sender's message.
+    """
+    if isinstance(message, InstagramShare):
+        return SenderMessage(
+            platform=PLATFORM,
+            sender_id=message.sender_id,
+            message_id=message.message_id,
+            received_at=message.sent_at,
+            is_share=True,
+        )
+    return SenderMessage(
+        platform=PLATFORM,
+        sender_id=message.sender_id,
+        message_id=message.message_id,
+        received_at=message.sent_at,
+        is_share=False,
+        text=message.text,
+        quick_reply_payload=message.quick_reply_payload,
     )
 
 

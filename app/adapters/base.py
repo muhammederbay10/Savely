@@ -4,6 +4,10 @@ An adapter turns one platform's input into a `CaptureEvent` (something the user
 saved) or a `ChatMessage` (something the user wrote to the bot). Everything
 after the adapter works on these two objects and knows nothing about the
 platform's own payloads.
+
+Before either is built, the signup gate (decision record 0023) reads each
+message as a `SenderMessage`: it knows only the sender's platform id, because
+the sender may not be a Savely user yet.
 """
 
 from datetime import datetime
@@ -78,4 +82,33 @@ class ChatMessage(BaseModel):
     text: NonEmptyText
     message_id: NonEmptyText
     received_at: datetime
+    quick_reply_payload: NonEmptyText | None = None
+
+
+class SenderMessage(BaseModel):
+    """One message as the signup gate reads it, before the sender is known to be a user.
+
+    It holds no shared post: the gate never stores one for a sender who has not
+    signed up.
+
+    Attributes:
+        platform: The platform the message was sent on.
+        sender_id: The platform's id of the sender.
+        message_id: The platform's id of the message.
+        received_at: When the sender sent the message.
+        is_share: Whether the message shares a post.
+        text: What the sender wrote, or the label of the button they tapped;
+            `None` for a share.
+        quick_reply_payload: The payload of the button the sender tapped;
+            `None` for typed text and for a share.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    platform: Platform
+    sender_id: NonEmptyText
+    message_id: NonEmptyText
+    received_at: datetime
+    is_share: bool
+    text: str | None = None
     quick_reply_payload: NonEmptyText | None = None

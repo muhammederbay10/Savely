@@ -1,0 +1,7 @@
+{
+  "status_code": 429,
+  "request_id": "request-id-test-00000000-0000-4000-8000-000000000003",
+  "error_type": "too_many_requests",
+  "error_message": "Too many requests have been made.",
+  "error_url": "https://stytch.com/docs/api/errors/429#too_many_requests"
+}

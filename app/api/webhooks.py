@@ -1,8 +1,10 @@
 """Webhook endpoints: Meta's verification handshake and the Instagram `messages` webhook.
 
-`POST /webhooks/instagram` does only quick work: it checks the signature, stores
-the share or routes the text, queues a job and answers. Meta delivers a webhook
-again when the answer is slow or not a 200, so the heavy work runs in the jobs.
+`POST /webhooks/instagram` does only quick work: it checks the signature, passes
+each message through the signup gate (`app/signup/gate.py`, decision record
+0023), stores the share or routes the text, queues a job and answers. Meta
+delivers a webhook again when the answer is slow or not a 200, so the heavy
+work runs in the jobs. A message the gate handles never reaches ingestion.
 
 | Answer | When |
 |---|---|
@@ -14,6 +16,7 @@ again when the answer is slow or not a 200, so the heavy work runs in the jobs.
 
 import hmac
 import logging
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
@@ -22,18 +25,24 @@ from fastapi.responses import PlainTextResponse
 from app.adapters import instagram
 from app.config.base import Settings
 from app.ingestion.service import IngestionService
+from app.signup.gate import GateDecision, SignupGate
 
 logger = logging.getLogger(__name__)
 
 _SUBSCRIBE_MODE = "subscribe"
 
 
-def create_instagram_webhook_router(settings: Settings, ingestion: IngestionService) -> APIRouter:
+def create_instagram_webhook_router(
+    settings: Settings, ingestion: IngestionService, gate: SignupGate | None = None
+) -> APIRouter:
     """Build the routes under `/webhooks/instagram`.
 
     Args:
         settings: Holds the Meta app secret and the webhook verify token.
         ingestion: Stores captures and queues jobs.
+        gate: Sees every message first and keeps signup messages, and those
+            of senders who have not signed up, from ingestion. `None` lets
+            every message through.
 
     Returns:
         A router with the `GET` handshake and the `POST` webhook.
@@ -99,14 +108,36 @@ def create_instagram_webhook_router(settings: Settings, ingestion: IngestionServ
             logger.warning("instagram_webhook_payload_rejected", extra={"reason": str(error)})
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid payload") from error
         for message in messages:
-            await _ingest(ingestion, message)
+            user_id = await _user_of(ingestion, gate, message)
+            if user_id is not None:
+                await _ingest(ingestion, message, user_id)
         return Response(status_code=status.HTTP_200_OK)
 
     return router
 
 
-async def _ingest(ingestion: IngestionService, message: instagram.InstagramMessage) -> None:
-    user_id = await ingestion.resolve_user(instagram.PLATFORM, message.sender_id)
+async def _user_of(
+    ingestion: IngestionService, gate: SignupGate | None, message: instagram.InstagramMessage
+) -> uuid.UUID | None:
+    """Return the user a message is ingested for; `None` when the gate keeps it from ingestion."""
+    if gate is None:
+        return await ingestion.resolve_user(instagram.PLATFORM, message.sender_id)
+    sender_message = instagram.to_sender_message(message)
+    if await gate.admit(sender_message) is GateDecision.HANDLED:
+        return None
+    if not gate.requires_signup:
+        return await ingestion.resolve_user(instagram.PLATFORM, message.sender_id)
+    # The gate saw an account, but "delete my data" may have removed it since:
+    # only a finished signup may create one again.
+    user_id = await ingestion.find_user(instagram.PLATFORM, message.sender_id)
+    if user_id is None:
+        await gate.turn_away(sender_message)
+    return user_id
+
+
+async def _ingest(
+    ingestion: IngestionService, message: instagram.InstagramMessage, user_id: uuid.UUID
+) -> None:
     if isinstance(message, instagram.InstagramShare):
         await ingestion.ingest_capture(instagram.to_capture_event(message, user_id))
     else:

@@ -21,6 +21,9 @@ SCHEMA_TABLES = {
     "entity_availability",
     "vocabulary",
     "vocabulary_alias",
+    "pairing_request",
+    "web_identity",
+    "provider_account_deletion",
 }
 # Alembic's own bookkeeping table and the table PostGIS creates for itself.
 TABLES_OUTSIDE_THE_SCHEMA = {"alembic_version", "spatial_ref_sys"}

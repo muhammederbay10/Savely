@@ -8,6 +8,7 @@ and keyword arguments:
 |---|---|---|
 | `index_saved_item` | `user_id`, `saved_item_id` | `capture:<saved_item_id>` |
 | `answer_chat_message` | `user_id`, `message_receipt_id` | `chat:<message_receipt_id>` |
+| `send_signup_reply` | `platform`, `sender_id`, `reply`, `request_id`, `last_message_at` | none |
 
 The indexing worker's stuck-item sweeper queues `index_saved_item` again, with
 the same job id, for an item no job is working on any more (record 0012).
@@ -15,6 +16,9 @@ the same job id, for an item no job is working on any more (record 0012).
 The arguments are ids only, as text. Captions, texts and media links stay in
 the payloads hash (`app/ingestion/session_state.py`), which "delete my data"
 erases. A worker that finds no payload stops: the user was deleted.
+`send_signup_reply` is queued by the signup gate (`app/signup/gate.py`) for a
+sender who may have no user yet. It carries the sender's platform id, the name
+of a fixed reply and the pairing request's id, and no message content.
 
 **Each job name has its own queue** (`INDEXING_QUEUE`, `CHAT_QUEUE`). A worker
 reads only the queue of the jobs it runs, so the indexing worker never takes a
@@ -49,11 +53,16 @@ JobArguments = Mapping[str, Any]
 
 INDEX_SAVED_ITEM_JOB = "index_saved_item"
 ANSWER_CHAT_MESSAGE_JOB = "answer_chat_message"
+SEND_SIGNUP_REPLY_JOB = "send_signup_reply"
 
 # arq's queues are sorted sets named like its own default queue (`arq:queue`).
 INDEXING_QUEUE = f"{default_queue_name}:indexing"
 CHAT_QUEUE = f"{default_queue_name}:chat"
-_QUEUE_OF_JOB = {INDEX_SAVED_ITEM_JOB: INDEXING_QUEUE, ANSWER_CHAT_MESSAGE_JOB: CHAT_QUEUE}
+_QUEUE_OF_JOB = {
+    INDEX_SAVED_ITEM_JOB: INDEXING_QUEUE,
+    ANSWER_CHAT_MESSAGE_JOB: CHAT_QUEUE,
+    SEND_SIGNUP_REPLY_JOB: CHAT_QUEUE,
+}
 # Every queue a job of ours can be in. arq's default queue is included because
 # jobs queued before the queues were split are still there, and "delete my data"
 # must remove them too.
@@ -64,7 +73,8 @@ def queue_of(job_name: str) -> str:
     """Return the queue that jobs of one name go to.
 
     Args:
-        job_name: `INDEX_SAVED_ITEM_JOB` or `ANSWER_CHAT_MESSAGE_JOB`.
+        job_name: `INDEX_SAVED_ITEM_JOB`, `ANSWER_CHAT_MESSAGE_JOB` or
+            `SEND_SIGNUP_REPLY_JOB`.
 
     Returns:
         The queue's Redis key.
@@ -135,6 +145,19 @@ def chat_job_id(message_receipt_id: UUID) -> str:
         The job id. It is the same for every delivery of the same message.
     """
     return f"chat:{message_receipt_id}"
+
+
+def signup_reply_job_id(platform: str, message_id: str) -> str:
+    """Return the id of the job that answers one message at the signup gate.
+
+    Args:
+        platform: The platform the message was sent on.
+        message_id: The platform's id of the message.
+
+    Returns:
+        The job id. It is the same for every delivery of the same message.
+    """
+    return f"signup:{platform}:{message_id}"
 
 
 class JobQueue(Protocol):
@@ -222,7 +245,8 @@ class ArqJobQueue:
         """Remove jobs from every queue, with their retry state and kept results.
 
         A job a worker is running at this moment finishes. arq then keeps its
-        result, which holds only the job's ids.
+        result with the job's arguments, unless the job is registered with
+        `keep_result=0`, as signup replies are.
 
         Args:
             job_ids: The ids of the jobs.

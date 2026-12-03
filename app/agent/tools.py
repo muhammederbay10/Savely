@@ -77,6 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.deletion_requests import DeletionRequests, PendingDeletion
 from app.agent.replies.answers import ResultCard
+from app.agent.replies.deletion import with_provider_deletion_pending
 from app.agent.search.fallback import FallbackLevel
 from app.agent.search.normalization import NormalizationMethod
 from app.agent.search.query import (
@@ -915,20 +916,23 @@ class UserTools:
         if self._now() >= pending.deadline:
             return _deletion_refused()
         try:
-            deleted_items = await self._eraser.erase(
+            erasure = await self._eraser.erase(
                 self._context.user_id, deadline=pending.deadline, now=self._now
             )
         except ErasureDeadlinePassedError:
             return _deletion_refused()
-        if deleted_items is None:
+        if erasure is None:
             return _deletion_refused()
+        done_text = pending.done_text
+        if erasure.provider_deletion_pending:
+            done_text = with_provider_deletion_pending(done_text)
         return ToolOutcome(
-            content={"deleted": True, "saved_items": deleted_items},
+            content={"deleted": True, "saved_items": erasure.saved_items},
             completion=DeletionCompletion(
                 language=pending.language,
-                done_text=pending.done_text,
+                done_text=done_text,
                 recipients=recipients,
-                saved_items=deleted_items,
+                saved_items=erasure.saved_items,
             ),
         )
 

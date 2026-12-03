@@ -8,12 +8,15 @@ from datetime import timedelta
 import pytest
 from arq.connections import ArqRedis
 from httpx import ASGITransport, AsyncClient
-from pydantic import PostgresDsn, RedisDsn, SecretStr
+from pydantic import HttpUrl, PostgresDsn, RedisDsn, SecretStr
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.auth.fakes import FakeAuthProvider
+from app.config.auth import AuthSettings
 from app.config.base import Settings
+from app.config.signup_mode import SignupMode
 from app.ingestion.jobs import create_arq_redis
 from app.ingestion.session_state import RedisIngestionState
 from app.main import create_app
@@ -37,6 +40,24 @@ TEST_META_APP_SECRET = "synthetic-app-secret-7c1e"
 TEST_META_WEBHOOK_VERIFY_TOKEN = "synthetic-verify-token-52ab"
 TEST_COLLECTION_HINT_WINDOW_SECONDS = 30
 TEST_INGESTION_STATE_TTL_SECONDS = 3600
+TEST_SIGNUP_BASE_URL = "https://signup.example.test/"
+TEST_PAIRING_CODE_LENGTH = 8
+TEST_PAIRING_CODE_TTL_SECONDS = 600
+TEST_PAIRING_MAX_FAILED_CLAIMS_PER_HOUR = 3
+TEST_SIGNUP_REMINDER_INTERVAL_SECONDS = 3600
+TEST_PAIRING_MAX_CODES_PER_HOUR = 3
+TEST_WEB_SESSION_MINUTES = 30
+TEST_SIGNUP_MAX_EMAIL_CODES_PER_HOUR = 3
+# High, because the website-wide count is shared by every test in a run.
+TEST_SIGNUP_MAX_EMAIL_CODES_TOTAL_PER_HOUR = 100000
+TEST_UNLINKED_WEB_ACCOUNT_TTL_SECONDS = 604800
+TEST_SIGNUP_STATUS_REFRESH_SECONDS = 5
+TEST_INSTAGRAM_BOT_USERNAME = "savely.test.bot"
+TEST_AUTH_PROVIDER_API_URL = "https://auth-provider.example.test"
+TEST_AUTH_PROVIDER_PROJECT_ID = "project-test-synthetic"
+TEST_AUTH_PROVIDER_SECRET = "synthetic-auth-provider-secret-3f9d"
+TEST_AUTH_PROVIDER_TIMEOUT_SECONDS = 5.0
+TEST_EMAIL_CODE_MINUTES = 10
 
 
 LOGGERS_CHANGED_BY_LOGGING_SETUP = (
@@ -75,9 +96,44 @@ def settings() -> Settings:
     )
 
 
+def make_auth_settings() -> AuthSettings:
+    """Signup settings with the test values, never read from the environment."""
+    return AuthSettings(
+        _env_file=None,
+        signup_base_url=HttpUrl(TEST_SIGNUP_BASE_URL),
+        pairing_code_length=TEST_PAIRING_CODE_LENGTH,
+        pairing_code_ttl_seconds=TEST_PAIRING_CODE_TTL_SECONDS,
+        pairing_max_failed_claims_per_hour=TEST_PAIRING_MAX_FAILED_CLAIMS_PER_HOUR,
+        signup_reminder_interval_seconds=TEST_SIGNUP_REMINDER_INTERVAL_SECONDS,
+        pairing_max_codes_per_hour=TEST_PAIRING_MAX_CODES_PER_HOUR,
+        web_session_minutes=TEST_WEB_SESSION_MINUTES,
+        signup_max_email_codes_per_hour=TEST_SIGNUP_MAX_EMAIL_CODES_PER_HOUR,
+        signup_max_email_codes_total_per_hour=TEST_SIGNUP_MAX_EMAIL_CODES_TOTAL_PER_HOUR,
+        unlinked_web_account_ttl_seconds=TEST_UNLINKED_WEB_ACCOUNT_TTL_SECONDS,
+        signup_status_refresh_seconds=TEST_SIGNUP_STATUS_REFRESH_SECONDS,
+        instagram_bot_username=TEST_INSTAGRAM_BOT_USERNAME,
+    )
+
+
 @pytest.fixture
-async def client(settings: Settings) -> AsyncIterator[AsyncClient]:
-    transport = ASGITransport(app=create_app(settings))
+def auth_settings() -> AuthSettings:
+    """Signup settings with the test values."""
+    return make_auth_settings()
+
+
+@pytest.fixture
+def auth_provider() -> FakeAuthProvider:
+    """An in-memory auth provider; the app never calls Stytch in tests."""
+    return FakeAuthProvider()
+
+
+@pytest.fixture
+async def client(
+    settings: Settings, auth_settings: AuthSettings, auth_provider: FakeAuthProvider
+) -> AsyncIterator[AsyncClient]:
+    transport = ASGITransport(
+        app=create_app(settings, auth_settings, auth_provider, SignupMode.OPEN)
+    )
     async with AsyncClient(transport=transport, base_url="http://testserver") as http_client:
         yield http_client
 

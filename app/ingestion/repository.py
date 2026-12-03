@@ -84,6 +84,22 @@ async def find_or_create_user(
     return user.id
 
 
+async def find_user(
+    session: AsyncSession, platform: str, platform_user_id: str
+) -> uuid.UUID | None:
+    """Return our user for a platform account, or `None` when it has none.
+
+    Args:
+        session: The session to work in.
+        platform: The platform the account is on.
+        platform_user_id: The platform's id of the account.
+
+    Returns:
+        The user's id, or `None`.
+    """
+    return await _find_user_id(session, platform, platform_user_id)
+
+
 async def store_capture(session: AsyncSession, event: CaptureEvent) -> StoredCapture:
     """Store a capture event as a saved item, once per post and once per message.
 

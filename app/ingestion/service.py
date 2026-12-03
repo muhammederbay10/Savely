@@ -50,6 +50,7 @@ from app.ingestion.jobs import (
 from app.ingestion.repository import (
     StoredCapture,
     find_or_create_user,
+    find_user,
     is_unlabelled_item,
     lock_user,
     store_capture,
@@ -115,6 +116,26 @@ class IngestionService:
         """
         async with self._session_factory.begin() as session:
             return await find_or_create_user(session, platform, platform_user_id)
+
+    async def find_user(self, platform: Platform, platform_user_id: str) -> uuid.UUID | None:
+        """Return our user for a platform account, without creating one.
+
+        While signup is required (decision record 0023), only a finished signup
+        creates a user, so a message whose account is gone, e.g. deleted a
+        moment after the signup gate let the message through, finds none.
+
+        Args:
+            platform: The platform the account is on.
+            platform_user_id: The platform's id of the account.
+
+        Returns:
+            The user's id; `None` when the account has no user.
+
+        Raises:
+            sqlalchemy.exc.SQLAlchemyError: If the database cannot be reached.
+        """
+        async with self._session_factory() as session:
+            return await find_user(session, platform, platform_user_id)
 
     async def ingest_capture(self, event: CaptureEvent) -> IngestionOutcome:
         """Store a capture as a saved item, record the share and queue the item's indexing.

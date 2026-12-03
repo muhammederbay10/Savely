@@ -16,7 +16,10 @@ from httpx import ASGITransport, AsyncClient
 
 from app.adapters.base import CaptureEvent, ChatMessage
 from app.api.webhooks import create_instagram_webhook_router
+from app.auth.fakes import FakeAuthProvider
+from app.config.auth import AuthSettings
 from app.config.base import Settings
+from app.config.signup_mode import SignupMode
 from app.ingestion.service import IngestionOutcome
 from app.main import create_app
 from tests.conftest import TEST_META_APP_SECRET, TEST_META_WEBHOOK_VERIFY_TOKEN
@@ -322,9 +325,21 @@ async def test_app_refuses_an_unsigned_webhook_before_touching_postgres_or_redis
 
 
 async def test_app_shuts_down_cleanly_when_it_never_reached_postgres_or_redis(
-    settings: Settings,
+    settings: Settings, auth_settings: AuthSettings, auth_provider: FakeAuthProvider
 ) -> None:
-    app = create_app(settings)
+    app = create_app(settings, auth_settings, auth_provider, SignupMode.OPEN)
 
     async with app.router.lifespan_context(app):
         pass
+
+
+async def test_with_signup_off_the_app_needs_no_signup_settings_and_has_no_signup_pages(
+    settings: Settings,
+) -> None:
+    app = create_app(settings, signup_mode=SignupMode.OFF)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        response = await http_client.get("/signup")
+
+    assert response.status_code == 404

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+{% if refresh_seconds %}<meta http-equiv="refresh" content="{{ refresh_seconds }}">{% endif %}
+<title>{% block title %}Sign up{% endblock %} · Savely</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0;
+         background: #f6f6f4; color: #1c1c1c; line-height: 1.5; }
+  main { max-width: 26rem; margin: 3rem auto; padding: 2rem; background: #fff;
+         border-radius: 12px; box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
+  h1 { font-size: 1.4rem; margin-top: 0; }
+  label { display: block; font-weight: 600; margin-bottom: .3rem; }
+  input[type=email], input[type=text] { width: 100%; box-sizing: border-box; font-size: 1.1rem;
+         padding: .6rem; border: 1px solid #bbb; border-radius: 8px; }
+  button, .button { display: inline-block; font-size: 1rem; padding: .6rem 1.2rem; margin-top: 1rem;
+         border: 0; border-radius: 8px; background: #1c1c1c; color: #fff; cursor: pointer;
+         text-decoration: none; }
+  .secondary { background: #e6e6e3; color: #1c1c1c; }
+  .error { color: #a4161a; }
+  .notice { background: #f1f1ee; padding: .6rem .8rem; border-radius: 8px; }
+  .code { font-family: ui-monospace, Menlo, monospace; font-size: 1.6rem; letter-spacing: .1em;
+          background: #f1f1ee; padding: .8rem; border-radius: 8px; text-align: center;
+          user-select: all; }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; }
+  .about { color: #444; margin-bottom: 1.5rem; }
+  .about ol { padding-left: 1.3rem; }
+  footer { margin-top: 2rem; font-size: .85rem; color: #666; }
+  footer form { display: inline; }
+  footer button { background: none; color: #666; padding: 0; margin: 0; text-decoration: underline;
+                  font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+{% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+{% block content %}{% endblock %}
+{% if signed_in %}
+<footer>
+  <form method="post" action="/signup/sign-out">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Use a different email</button>
+  </form>
+</footer>
+{% endif %}
+</main>
+</body>
+</html>

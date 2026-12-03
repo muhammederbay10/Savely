@@ -8,10 +8,12 @@ import pytest
 
 from app.agent.replies.deletion import (
     DELETION_CONFIRM_PAYLOAD,
+    PROVIDER_DELETION_PENDING_TEXT,
     WARNING_SIGN,
     DeletionWording,
     DeletionWordingProblem,
     confirms_deletion,
+    with_provider_deletion_pending,
 )
 from app.agent.replies.messenger import MAX_QUICK_REPLY_TITLE_CHARACTERS, MAX_TEXT_BYTES
 
@@ -127,3 +129,19 @@ def test_the_done_message_is_kept_trimmed() -> None:
     wording = DeletionWording(**{**GERMAN.__dict__, "done": "  Erledigt.  "})
 
     assert wording.done_text() == "Erledigt."
+
+
+def test_a_pending_sign_in_deletion_is_added_after_the_models_done_message() -> None:
+    text = with_provider_deletion_pending(ARABIC.done_text())
+
+    assert text == f"{ARABIC.done_text()}\n\n{PROVIDER_DELETION_PENDING_TEXT}"
+
+
+def test_a_done_message_too_long_for_the_pending_line_is_replaced_by_a_short_one() -> None:
+    long_done = "x" * MAX_TEXT_BYTES
+
+    text = with_provider_deletion_pending(long_done)
+
+    assert len(text.encode()) <= MAX_TEXT_BYTES
+    assert long_done not in text
+    assert text.endswith(PROVIDER_DELETION_PENDING_TEXT)

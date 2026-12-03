@@ -1,0 +1,7 @@
+{
+  "status_code": 404,
+  "request_id": "request-id-test-00000000-0000-4000-8000-000000000003",
+  "error_type": "otp_code_not_found",
+  "error_message": "The passcode provided was incorrect and could not be authenticated.",
+  "error_url": "https://stytch.com/docs/api/errors/404#otp_code_not_found"
+}

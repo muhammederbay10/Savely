@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Sign up for Savely</h1>
+<section class="about" aria-label="What Savely is">
+  <p>Savely keeps track of the posts and reels you save on Instagram. Share a post with the
+    Savely bot in a DM, then ask it in your own words, like "cafés I saved in Brooklyn" or
+    "horror movies I saved that are on Netflix". It answers from your own saves, with links.</p>
+  <p>Signing up takes three short steps:</p>
+  <ol>
+    <li>Confirm your email with a code we send you.</li>
+    <li>Send the pairing code you get here to the Savely bot on Instagram.</li>
+    <li>Confirm the link, here and in the chat.</li>
+  </ol>
+  <p>We never ask for your Instagram password, and nothing you save is shown to anyone else.</p>
+</section>
+<form method="post" action="/signup/email">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="email" required maxlength="254">
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <button type="submit">Send me a code</button>
+</form>
+{% endblock %}

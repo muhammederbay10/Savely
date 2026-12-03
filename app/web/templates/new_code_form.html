@@ -1,0 +1,4 @@
+<form method="post" action="/signup/pair">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">{% if state == "needs_code" %}Get my code{% else %}Get a new code{% endif %}</button>
+</form>

@@ -18,14 +18,14 @@ from pathlib import Path
 
 import pytest
 from arq.connections import ArqRedis
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.base import CaptureEvent, ChatMessage
 from app.agent.agent import AgentAnswer, AgentStepLimitError, AgentTurn
 from app.agent.deletion_requests import PendingDeletion, RedisDeletionRequests
 from app.agent.replies.answers import AnswerSender, DeliveryReport
-from app.agent.replies.deletion import DELETION_CONFIRM_PAYLOAD
+from app.agent.replies.deletion import DELETION_CONFIRM_PAYLOAD, with_provider_deletion_pending
 from app.agent.replies.messenger import MessengerRequestError
 from app.agent.send import send_answer
 from app.agent.tools import (
@@ -34,8 +34,16 @@ from app.agent.tools import (
     SEARCH_ITEMS_TOOL,
     PlatformRecipient,
 )
-from app.db.deletion import UserDataEraser, UserDataOutsidePostgres
-from app.db.models import PlatformAccount, SavedItem, User
+from app.auth.base import AuthProviderError
+from app.auth.fakes import FAKE_PROVIDER_NAME, FakeAuthProvider
+from app.db.deletion import ProviderAccountDeleter, UserDataEraser, UserDataOutsidePostgres
+from app.db.models import (
+    PlatformAccount,
+    ProviderAccountDeletion,
+    SavedItem,
+    User,
+    WebIdentity,
+)
 from app.ingestion.erasure import IngestionDataEraser
 from app.ingestion.jobs import CHAT_QUEUE, INDEXING_QUEUE, ArqJobQueue
 from app.ingestion.service import IngestionService
@@ -44,6 +52,7 @@ from app.models.base import GenerationRequest, GenerationResult, Generator
 from app.models.errors import ModelError, ModelUnavailableError
 from app.models.fakes import FakeGenerator
 from app.pipeline.media.storage import LocalMediaStore
+from app.signup.cleanup import ProviderAccountDeletions
 from tests.agent.agent_support import (
     CONFIRM_MINUTES,
     CONFIRM_SECONDS,
@@ -102,12 +111,14 @@ class Stores:
         self,
         script: Sequence[GenerationResult | ModelError],
         wrap_generator: Callable[[FakeGenerator], Generator] | None = None,
+        provider_accounts: ProviderAccountDeleter | None = None,
     ) -> AgentUnderTest:
         return build_agent(
             self.sessions,
             script,
             deletion_requests=self.requests,
             outside_postgres=self.outside_postgres(),
+            provider_accounts=provider_accounts,
             clock=self.clock,
             wrap_generator=wrap_generator,
         )
@@ -351,6 +362,44 @@ async def test_completion_needs_no_model_call_after_the_erasure(
         assert not await user_exists(stores, user.user_id)
     finally:
         await clean_up(stores, user)
+
+
+@pytest.mark.parametrize("provider_fails", [False, True])
+async def test_the_done_message_says_when_the_sign_in_email_is_still_being_removed(
+    stores: Stores, provider_fails: bool
+) -> None:
+    user = await save_something(stores, LEAVING_SENDER_ID)
+    provider_user_id = f"fake-user-{uuid.uuid4()}"
+    async with stores.sessions.begin() as session:
+        session.add(
+            WebIdentity(
+                user_id=user.user_id, provider=FAKE_PROVIDER_NAME, provider_user_id=provider_user_id
+            )
+        )
+    provider = FakeAuthProvider()
+    if provider_fails:
+        provider.fail_next["delete_user"] = AuthProviderError("synthetic outage")
+    deletions = ProviderAccountDeletions(
+        stores.sessions, provider, request_retention=timedelta(minutes=30)
+    )
+    agent = stores.agent([REQUEST, deletion_answer("en"), CONFIRM], provider_accounts=deletions)
+
+    try:
+        await request_deletion(agent, user, "delete my data")
+        result = await answer(agent, user, "yes", confirmed=True)
+
+        done = deletion_wording("en").done_text()
+        expected = with_provider_deletion_pending(done) if provider_fails else done
+        assert result.messages.intro == expected
+        assert not await user_exists(stores, user.user_id)
+    finally:
+        await clean_up(stores, user)
+        async with stores.sessions.begin() as session:
+            await session.execute(
+                delete(ProviderAccountDeletion).where(
+                    ProviderAccountDeletion.provider_user_id == provider_user_id
+                )
+            )
 
 
 @pytest.mark.parametrize("reply", ["no, keep my data", "cafés in Brooklyn?"])
@@ -675,7 +724,7 @@ async def test_a_failing_store_leaves_postgres_unchanged_and_a_repeat_succeeds(
             user.user_id
         )
 
-        assert deleted == 1
+        assert deleted is not None and deleted.saved_items == 1
         assert not await user_exists(stores, user.user_id)
         assert not (stores.media_root / str(user.user_id)).exists()
         assert str(user.user_id) not in await queued_job_users(stores.redis)

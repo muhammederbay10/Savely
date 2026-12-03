@@ -1,0 +1,7 @@
+{
+  "status_code": 400,
+  "request_id": "request-id-test-00000000-0000-4000-8000-000000000003",
+  "error_type": "invalid_email",
+  "error_message": "Email format is invalid.",
+  "error_url": "https://stytch.com/docs/api/errors/400#invalid_email"
+}

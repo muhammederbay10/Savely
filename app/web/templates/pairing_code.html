@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Send your code{% endblock %}
+{% block content %}
+<h1>Send this to Savely on Instagram</h1>
+<p>Copy this message and send it to <strong>@{{ bot_username }}</strong> from your own
+Instagram account:</p>
+<p class="code">LINK {{ code }}</p>
+<p>It works for {{ lifetime_minutes }} minutes, once. Never send it for someone else.</p>
+<div class="row">
+  <a class="button" href="{{ instagram_chat_url }}" target="_blank" rel="noopener noreferrer">Open Instagram chat</a>
+  <a class="button secondary" href="/signup/pair">I sent it</a>
+</div>
+{% endblock %}

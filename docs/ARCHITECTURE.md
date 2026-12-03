@@ -45,12 +45,17 @@ flowchart LR
     MM["Multimodal model<br/>(rare escalation)"]
     EMB["Embedding model"]
     RES["Resolvers<br/>Google Places · TMDB · Open Library"]
+    AUTH["Auth provider<br/>(Stytch: email codes, sessions)"]
   end
+
+  WEB["Signup website<br/>(pages served by the API)"]
 
   IG & SE & BX & XT --> ING --> Q --> W
   W --> DEC & STT & TXT & MM & EMB & RES
   W --> PG & OBJ
   IG <-->|"chat messages"| AG
+  WEB --> AUTH
+  WEB -->|"pairing requests, links"| PG
   AG -->|"tools: SQL + vector search"| PG
   AG <--> MEM
   MEM --> PG & RD
@@ -96,7 +101,11 @@ class CaptureEvent(BaseModel):
 ### 3.2 Ingestion API
 - `GET /webhooks/instagram`: Meta's verification handshake (`hub.mode`, `hub.verify_token`, `hub.challenge`).
 - `POST /webhooks/instagram`: verify the `X-Hub-Signature-256` HMAC, check for duplicates by message id, map to a `CaptureEvent` or a chat message, **enqueue, and return 200 immediately**. Meta retries slow webhooks.
-- The first message from an account creates its `USER` and `PLATFORM_ACCOUNT`.
+- **The signup gate** (`app/signup/gate.py`, decision record 0023) reads every message first, after the signature check and before anything is stored. A tap on the Instagram confirmation's buttons (`savely:signup:yes|no:<request id>`) and a `LINK <code>` message are handled by the gate, from linked and unlinked senders alike, and never reach chat routing, `CONVERSATION_MSG` or the logs. Any other message passes when the sender has a `PLATFORM_ACCOUNT` (every account from before the gate keeps working) or when `SIGNUP_MODE` is `open`. Otherwise the sender is sent the signup link at most once per `SIGNUP_REMINDER_INTERVAL_SECONDS` and nothing they sent is stored: no user, item, payload or receipt. The gate keeps only two short-lived Redis keys per sender (the reminder limit and the wrong-code count, `PAIRING_MAX_FAILED_CLAIMS_PER_HOUR`) and queues a `send_signup_reply` job on the chat queue, under an id made from the message's id. The reminder names the step the sender is stuck on: a sender with a claim not yet tapped gets the Instagram confirmation again, one who tapped "Yes, link" is told to finish on the website, and anyone else (a new sender, an expired claim, someone who deleted their data) gets the signup link. The chat worker sends the fixed English reply; for a claimed code it first looks up the sender's username through Meta's User Profile API and keeps it on the `PAIRING_REQUEST`. A `LINK <code>` from an account whose user already has a `WEB_IDENTITY` claims nothing. While signup is required, a message the gate lets through only reaches an account that exists: ingestion looks the user up and never creates one, so a message that arrives while "delete my data" runs gets the signup link, not a new account. The reminder limit is lifted when a code is claimed or "Yes, link" is tapped, and a reminder about a claim waits no longer than the code lives (`PAIRING_CODE_TTL_SECONDS`). The ids of the signup replies queued for a sender are kept in Redis so "delete my data" can take them off the queue; just before sending, the chat worker checks again that "Your account is linked" goes to a linked sender and the invitations to an unlinked one, and it keeps no result of the job, whose arguments hold the sender's platform id.
+- `SIGNUP_MODE` (`app/config/signup_mode.py`) is read first by the API and the chat worker. With `off`, neither builds any signup part: no gate, no `/signup` pages, no Stytch client, no signup jobs or cleanup, and none of the signup settings is read. With `off` or `open`, the first message from an account creates its `USER` and `PLATFORM_ACCOUNT`, as before. With `required`, only linking an account creates them.
+- **The signup website** (`app/web/signup.py`, `app/signup/website.py`) is served by the same FastAPI app as server-rendered Jinja2 pages under `/signup`, so one public address serves the webhook and the website and `SIGNUP_BASE_URL` is that address plus `/signup`. A browser signs in with an email one-time code from the auth provider (Stytch, through `app/auth/`), gets a pairing code (shown once; only its digest is stored, at most `PAIRING_MAX_CODES_PER_HOUR` per email), and confirms the handle of the sender who claimed it. Every state-changing request is a form with a CSRF token, checked against a session the provider has just verified; a request belongs to the browser session that opened it (a digest of the provider's session id). Cookies are `Secure`, `HttpOnly`, `SameSite=Lax`; pages are `no-store`, `no-referrer` and can't be framed. Before the website uses a Stytch user that "delete my data" left waiting in `PROVIDER_ACCOUNT_DELETION`, it deletes that user at Stytch: a new email code then creates a new Stytch user, and a session of the erased user is refused. If Stytch still fails, the page asks the person to try again in a few minutes.
+- **The signup cleanup** (`app/signup/cleanup.py`) is an arq cron in the chat worker, every `SIGNUP_CLEANUP_INTERVAL_SECONDS`, at most `SIGNUP_CLEANUP_BATCH_SIZE` rows per step. It deletes `PAIRING_REQUEST`s that expired more than `WEB_SESSION_MINUTES` ago, whatever their status, and moves the deadline of each never-linked provider account to its latest request. Then it deletes the due `PROVIDER_ACCOUNT_DELETION` accounts at Stytch: a never-linked account that linked by then is kept, one with a pairing request still present waits, an account erased by "delete my data" is always deleted, and a Stytch failure leaves the row and stops the run until the next one. Every Stytch user is recorded as soon as the website emails it a code (Stytch creates the user then), so one that never links is deleted after `UNLINKED_WEB_ACCOUNT_TTL_SECONDS`. The website limits emailed codes per address and in all, per hour, before Stytch is called.
+- **The link** (`app/signup/linking.py`) runs in the transaction of whichever confirmation comes second, the Instagram tap or the website's button, with the request locked: it refuses when the email or the account's user already has a `WEB_IDENTITY`, reuses a grandfathered account's `USER` or creates the `USER` and `PLATFORM_ACCOUNT` (with the handle as `username`), writes the `WEB_IDENTITY` and marks the request `linked`. The bot then says "Your account is linked".
 - The webhook stores the `SAVED_ITEM` as `pending` and queues a job on Redis (`arq`): `index_saved_item` for a new item, `answer_chat_message` for a text, each on its own queue so a worker only takes the jobs it can run. Jobs carry only ids; the caption, text or media link they work on is kept with the user's ingestion state in Redis, which "delete my data" erases. Each job has an id made from the item or the text's receipt, so a webhook that is delivered twice is queued once. If the database or the queue fails, the webhook is answered with an error and Meta delivers it again (decision record 0009).
 - Each text gets a receipt by message id, kept before its job is queued, so a repeated delivery is handled the same way and queued once. Every text gets an `answer_chat_message` job. A text sent within `COLLECTION_HINT_WINDOW_SECONDS` after the user's last share before it, whose item has no collection yet, is bound to that share's item (a tap on one of the bot's buttons never is), including a repeated share of a post that is already saved, also when a later share was delivered first; its route is left `undecided`. Any other text is `chat`. The webhook calls no model.
 - The chat worker settles an `undecided` route once, before the response agent runs: one yes/no question to the decision model (`ROUTING_PROMPTS`), compared with `COLLECTION_HINT_MIN_PROBABILITY`. Under the user's row lock it writes the decision to the receipt and, for a hint, the item's collection; every later try, every overlapping try and every repeated delivery follows the receipt, and sets the collection again first in case the write that decided it rolled back. The indexer reads the collection and marks its save confirmation as started under the same lock, so the worker knows whether the confirmation still says the collection or it must send its own (decision record 0018).
@@ -348,6 +357,10 @@ erDiagram
   USER ||--o{ CONVERSATION_MSG : has
   ENTITY ||--o{ ENTITY_AVAILABILITY : "streaming per country"
   VOCABULARY ||--o{ VOCABULARY_ALIAS : "wordings"
+  PLATFORM_ACCOUNT |o--o{ PAIRING_REQUEST : "claims (by platform and id)"
+  USER ||--o| WEB_IDENTITY : "signed up with"
+  WEB_IDENTITY |o--o{ PAIRING_REQUEST : "opens (by provider user id)"
+  WEB_IDENTITY |o--o| PROVIDER_ACCOUNT_DELETION : "left after delete my data (by provider user id)"
 
   USER { uuid id  text display_name  text home_area  text country  text language  timestamptz created_at }
   PLATFORM_ACCOUNT { uuid id  uuid user_id  text platform  text platform_user_id  text username }
@@ -372,6 +385,13 @@ erDiagram
   CONVERSATION_MSG { uuid id  uuid user_id  text role  text content  timestamptz at }
   VOCABULARY { uuid id  text field  text value  vector embedding  int item_count  timestamptz created_at }
   VOCABULARY_ALIAS { uuid id  uuid vocabulary_id  text alias  text status  float probability  int correction_count  timestamptz created_at }
+  PAIRING_REQUEST {
+    uuid id  text provider_user_id  text browser_session_digest  text code_digest  text email_masked  text status
+    text claimed_platform  text claimed_platform_user_id  text claimed_handle
+    timestamptz instagram_confirmed_at  timestamptz web_confirmed_at  timestamptz expires_at  timestamptz created_at
+  }
+  WEB_IDENTITY { uuid id  uuid user_id  text provider  text provider_user_id  timestamptz created_at }
+  PROVIDER_ACCOUNT_DELETION { text provider  text provider_user_id  text reason  timestamptz delete_after  int failed_attempts  timestamptz created_at }
 ```
 
 - **`ENTITY`** is the real-world thing: a restaurant, a movie, a book. It's shared across all users, one record per `(source, external_id)`, e.g. `(google_places, ChIJ…)` or `(tmdb, 27205)`. Types without a resolver (study, recipe…) have no entity, and their info lives in `SAVED_ITEM.fields`.
@@ -388,7 +408,10 @@ erDiagram
 - **`ENRICHMENT_RUN`** has one row per step of an item (`fetch`, `classify`, `transcribe`, `extract`, `normalize`, `embed`, `confirm`), with `status` `done`, `failed` or `skipped`; the `confirm` step is first written as `started`, together with whether the item's collection is in it, right before the confirmation is sent, and its final output says whether the sent confirmation quoted the item's reel (`quote`, §3.3) and, for a save note, why the English fallback replaced it (`note_problem`); the extract step's output keeps the save note and the language it was asked in (`save_note`, `note_language`), so a retried job sends it without asking the model again; an item that fails for good with a collection gets a `confirm` step that only confirms the collection (`after_failure`, record 0018). A failed step keeps an `error` with no content in it. The normalize step's `output` records, per path, the vocabulary field, the outcome (`exact_value`, `exact_alias`, `matched`, `new`, `private` or `undecided`), the value and alias it went through, and the match probability.
 - **`VOCABULARY`** holds one canonical value per `field` (category, tag, cuisine, genre, subject, exam…) in English lower case, with an `embedding` for matching new wordings; `(field, value)` is unique. It's shared by all users, grows from real saves, and holds only wording that passed the privacy gate (§3.4).
 - **`VOCABULARY_ALIAS`** holds other wordings of a value, in any language, each with a `status`: `candidate` (one decision-model match), `verified` (confirmed, used for exact hits) or `rejected` (a wrong match, never used again). `probability` is the best match confidence seen, and `correction_count` counts user corrections against it. Which items matched through an alias is recorded in their `ENRICHMENT_RUN` normalize step, not here.
-- **"Delete my data"** goes through one eraser (`app/db/deletion.UserDataEraser`): first every store outside Postgres (ingestion's Redis state and queued jobs, a pending deletion request, short-term memory, stored media files), then the rows. If a store outside Postgres fails, Postgres is unchanged and the erasure can be repeated. Any new store of user data joins this eraser, which the chat worker builds (`app.agent.worker.build_toolbox`). The profile fields and `CONVERSATION_MSG` rows go with the `USER` row. It removes the user's items with their `raw_values` and enrichment runs, and lowers each value's `item_count`. The vocabulary keeps only gated, generic wording with no link to any user. A value no item uses any more can be cleaned up.
+- **`PAIRING_REQUEST`** pairs one Instagram account with one verified email (decision record 0023). The website opens it with a one-time code; the first sender to send `LINK <code>` claims it (`claimed_platform`, `claimed_platform_user_id`, `claimed_handle`); both sides confirm before the link. `status` is `open`, `claimed`, `linked`, `cancelled` or `expired`. It has no `user_id`, because it belongs to no user until it is linked. Only digests of the code (unique) and of the browser session are kept, and only the masked email. Every change locks the row first, so repeated or simultaneous claims and taps see each other's result.
+- **`WEB_IDENTITY`** is the auth provider's account a user signed up with (decision record 0023): one per user (`user_id` unique) and one user per provider account (`(provider, provider_user_id)` unique), so an email links to one Savely user. The email itself stays with the provider. It is deleted with its `USER`.
+- **`PROVIDER_ACCOUNT_DELETION`** lists the auth provider accounts Savely still has to delete at the provider, keyed by `(provider, provider_user_id)` and holding nothing else about the person. `reason` is `erased` (written in the "delete my data" transaction, due at once) or `never_linked` (written when the website emails a sign-in code, due `UNLINKED_WEB_ACCOUNT_TTL_SECONDS` later and moved later by each new code or pairing request; "delete my data" also writes one for the unlinked account behind each request the user claimed). The row goes once the provider confirmed the deletion; `failed_attempts` counts the failures before that.
+- **"Delete my data"** goes through one eraser (`app/db/deletion.UserDataEraser`): first every store outside Postgres (ingestion's Redis state and queued jobs, a pending deletion request, short-term memory, signup's counters and queued replies for each of the user's accounts, the counters of their email, stored media files), then the rows, including the `PAIRING_REQUEST`s the user's accounts claimed or their email opened, and the `WEB_IDENTITY`, whose provider account is recorded in `PROVIDER_ACCOUNT_DELETION` in the same transaction. After the commit the eraser deletes that account at Stytch (which also ends its sessions); if Stytch fails, the user's data is still gone, the signup cleanup retries the Stytch deletion, and the "done" reply gets a fixed English line saying the sign-in email is still being removed (`app/agent/replies/deletion.with_provider_deletion_pending`). The row stays until Stytch confirms the deletion. If a store outside Postgres fails, Postgres is unchanged and the erasure can be repeated. Any new store of user data joins this eraser, which the chat worker builds (`app.agent.worker.build_toolbox`). The profile fields and `CONVERSATION_MSG` rows go with the `USER` row. It removes the user's items with their `raw_values` and enrichment runs, and lowers each value's `item_count`. The vocabulary keeps only gated, generic wording with no link to any user. A value no item uses any more can be cleaned up.
 - Opening hours and ratings go out of date, so refresh `ENTITY.data` regularly (e.g. every 30 days), and also when the user asks for `open_now`. Streaming availability is refreshed per country (`ENTITY_AVAILABILITY`).
 - **Dedupe keys on `SAVED_ITEM`** (decision record 0007). A user's item is stored once per `(user_id, platform, platform_post_id)` and once per `(user_id, source_message_id)`, whichever of the two ids it has. `platform_post_id` and `post_url` may be empty: a reel saved into a collaborative collection has neither. Every item has at least a post id, a message id or a post link, and a missing value is never stored as empty text. The message-id key tells **messages apart, not reels**: the same reel saved through two messages (saved twice, or saved and also shared by DM) becomes two items, because nothing in the payloads links them.
 - Column-level choices (which columns may be empty, defaults, what is deleted with a user, index types) are in decision record 0007. The `MEMORY` table is created in Phase 2.
@@ -404,6 +427,8 @@ erDiagram
 | Media | ffmpeg and ffprobe (audio-track check, downscaled copies, stills, audio extraction), run as programs | Standard tool |
 | Object storage | A local folder in development (`MEDIA_STORAGE_DIR`), behind a `MediaStore` interface | A hosted store comes with deployment |
 | Resolvers | Google Places API (New) · TMDB API · Open Library / Google Books | Best coverage in each area. TMDB includes streaming availability per country |
+| Auth | Stytch (consumer API: email one-time codes and sessions), called over its REST API with `httpx`, behind `app/auth/` | Hosted email delivery, code expiry and attempt limits; separate test and live environments (decision record 0023) |
+| Web pages | Jinja2 templates rendered by FastAPI | The signup website is a few pages; one process and one address serve it and the webhook |
 | Hosting | Fly.io / Railway / Render to start | Public HTTPS URL for Meta's webhooks, and cheap |
 | Local dev | Docker Compose + ngrok/cloudflared tunnel | Meta needs a public HTTPS webhook URL |
 
@@ -421,13 +446,38 @@ Savely/
       retrieval.py          # RetrievalSettings
       agent.py              # AgentSettings
       chat.py               # ChatSettings: the chat worker and short-term memory
+      auth.py               # AuthSettings: the signup gate, pairing codes and the website (record 0023)
+      auth_provider.py      # AuthProviderSettings: the Stytch client
+      signup_cleanup.py     # SignupCleanupSettings: the signup cleanup in the chat worker
     logging_config.py       # structured (JSON) logging setup
     adapters/
-      base.py               # CaptureEvent and ChatMessage
+      base.py               # CaptureEvent, ChatMessage, and SenderMessage for the signup gate
       instagram.py          # signature check, webhook parsing → CaptureEvent / ChatMessage
+      instagram_profiles.py # a sender's username, from Meta's User Profile API (for signup)
     api/
       webhooks.py           # Meta's handshake and the Instagram `messages` webhook
       imports.py
+    auth/                   # the auth provider, behind one interface (record 0023)
+      base.py               # AuthProvider: email codes, sessions, deleting a user; its errors
+      stytch.py             # Stytch's REST API over httpx
+      fakes.py              # an in-memory provider for tests
+    web/                    # the signup website's pages under /signup
+      signup.py             # routes, cookies, CSRF, security headers
+      forms.py              # urlencoded forms and the CSRF check
+      templates/            # Jinja2 templates
+    signup/                 # the signup gate and pairing (record 0023)
+      gate.py               # every message's first stop: LINK codes, confirmation taps, invitations
+      codes.py              # pairing codes: generated, read from `LINK <code>`, stored as digests
+      repository.py         # linked senders; claim, confirm and cancel a pairing request on Instagram
+      web_repository.py     # open, confirm and cancel a pairing request on the website
+      linking.py            # the link transaction, once both sides confirmed
+      website.py            # the website's work: sign-in, pairing codes, confirmation
+      masking.py            # masks the email for the Instagram confirmation
+      state.py              # Redis keys: reminder limit, wrong-code count, queued replies, codes per email
+      replies.py            # the fixed English replies and the confirmation buttons' payloads
+      delivery.py           # the `send_signup_reply` job's work, in the chat worker
+      erasure.py            # erases signup's Redis keys for "delete my data"
+      cleanup.py            # the signup cleanup: old pairing requests, Stytch users to delete
     ingestion/
       service.py            # stores captures, binds texts to the share before them, queues jobs
       text_routing.py       # the chat worker's decision: collection name or chat (record 0018)
@@ -497,7 +547,7 @@ Savely/
       deletion_requests.py  # pending "delete my data" requests (Redis), with their deadline
       send.py               # sends an answer; a delivered deletion question becomes confirmable
       chat.py               # answers one chat message: memory in, agent, send, memory out
-      worker.py             # the chat worker (arq, chat queue) and the eraser of every store
+      worker.py             # the chat worker (arq, chat queue): answers, signup replies, signup cleanup, the eraser of every store
       deep_look.py          # parallel subagents + write-back
       search/
         retrieval.py        # hybrid SQL + vector search, fallback ladder, time budget

@@ -19,7 +19,7 @@ from app.agent.replies.deletion import DeletionWording
 from app.agent.search.retrieval import HybridRetriever
 from app.agent.tools import Toolbox
 from app.config.agent import AgentSettings
-from app.db.deletion import UserDataEraser, UserDataOutsidePostgres
+from app.db.deletion import ProviderAccountDeleter, UserDataEraser, UserDataOutsidePostgres
 from app.models.base import (
     Answer,
     GenerationRequest,
@@ -252,6 +252,7 @@ def build_agent(
     classifier: ScriptedClassifier | None = None,
     deletion_requests: DeletionRequests | None = None,
     outside_postgres: Sequence[UserDataOutsidePostgres] = (),
+    provider_accounts: ProviderAccountDeleter | None = None,
     clock: Callable[[], datetime] | None = None,
     wrap_generator: Callable[[FakeGenerator], Generator] | None = None,
     settings_object: AgentSettings | None = None,
@@ -270,6 +271,7 @@ def build_agent(
         classifier=vocabulary_classifier,
         deletion_requests=deletion_requests or MemoryDeletionRequests(),
         outside_postgres=outside_postgres,
+        provider_accounts=provider_accounts,
         clock=clock or FakeClock(),
     )
     agent = ResponseAgent(
@@ -291,6 +293,7 @@ def build_toolbox(
     classifier: ScriptedClassifier,
     deletion_requests: DeletionRequests,
     outside_postgres: Sequence[UserDataOutsidePostgres] = (),
+    provider_accounts: ProviderAccountDeleter | None = None,
     clock: Callable[[], datetime],
 ) -> Toolbox:
     """The real tools on the test database, with offline vocabulary corrections."""
@@ -313,7 +316,7 @@ def build_toolbox(
         ),
         registry=CONTENT_TYPES,
         deletion_requests=deletion_requests,
-        eraser=UserDataEraser(sessions, outside_postgres),
+        eraser=UserDataEraser(sessions, outside_postgres, provider_accounts),
         deletion_window=timedelta(seconds=CONFIRM_SECONDS),
         now=clock,
     )

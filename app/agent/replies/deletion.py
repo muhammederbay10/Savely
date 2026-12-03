@@ -18,6 +18,9 @@ code and never reads the words:
   fails any check is never sent, so nothing becomes confirmable.
 - The "done" message is written now, with the question, so nothing has to be
   written after the user's data is gone.
+- When the user's sign-in account at the auth provider (Stytch) could not be
+  deleted yet, the "done" message gets a fixed English line that says so
+  (`with_provider_deletion_pending`); the signup cleanup finishes it.
 """
 
 import string
@@ -43,6 +46,13 @@ WARNING_SIGN: Final = "⚠️"
 MINUTES_PLACEHOLDER: Final = "minutes"
 BUTTON_PLACEHOLDER: Final = "button"
 _CONFIRM_PLACEHOLDERS: Final = frozenset({MINUTES_PLACEHOLDER, BUTTON_PLACEHOLDER})
+# Fixed English for v1, like signup's replies (decision record 0023, point 10).
+PROVIDER_DELETION_PENDING_TEXT: Final = (
+    "One step is still running: your sign-in email will be removed from our login "
+    "service automatically, usually within a few minutes."
+)
+# Only used when the model's "done" message leaves no room for the line above.
+_SHORT_DONE_TEXT: Final = "Your Savely data is deleted."
 _PARAGRAPH_BREAK: Final = "\n\n"
 # Unicode's category for decimal digits, in any script: Latin, Arabic-Indic, Devanagari…
 _DIGIT_CATEGORY: Final = "Nd"
@@ -141,6 +151,23 @@ class DeletionWording:
     def done_text(self) -> str:
         """Return the "done" message, to keep with the request until the deletion."""
         return self.done.strip()
+
+
+def with_provider_deletion_pending(done_text: str) -> str:
+    """Add to a "done" message that the sign-in account's deletion is still running.
+
+    Args:
+        done_text: The model's "done" message.
+
+    Returns:
+        The message with `PROVIDER_DELETION_PENDING_TEXT` after it, within the
+        messenger's size limit. If the two don't fit together, a short fixed
+        English "done" stands in for the model's.
+    """
+    combined = f"{done_text}\n\n{PROVIDER_DELETION_PENDING_TEXT}"
+    if len(combined.encode()) <= MAX_TEXT_BYTES:
+        return combined
+    return f"{_SHORT_DONE_TEXT}\n\n{PROVIDER_DELETION_PENDING_TEXT}"
 
 
 def confirms_deletion(quick_reply_payload: str | None) -> bool:
