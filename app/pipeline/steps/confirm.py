@@ -18,12 +18,11 @@ post. When the model wrote no note, or one too long for a DM, a short English
 note (`FALLBACK_SAVE_NOTE`) is sent rather than nothing, and the output and
 the log say why (`NoteProblem`). The output records which language was used.
 
-The collection confirmation, sent on its own for an item whose indexing failed
-for good, keeps its fixed wording (`app.agent.replies.templates`): English
-until the user's language is known or while it has no wording.
+An item whose indexing fails for good gets no save note: it gets one failure
+notice instead (`app.pipeline.recovery.failure_notice`, SAV-46).
 
-Both the save confirmation and the collection confirmation reply to the
-message the item was saved with, so the user sees which reel they are about
+The save confirmation replies to the message the item was saved with, so
+the user sees which reel it is about
 (`app.agent.replies.quoting`, SAV-41). When Meta refuses the reply, the same
 text is sent once without the quote; the output records which happened.
 A failed send is recorded and not tried again, because a message whose
@@ -41,10 +40,6 @@ from app.agent.replies.quoting import QuoteOutcome, send_quoting
 from app.agent.replies.templates import (
     FALLBACK_LANGUAGE,
     FALLBACK_SAVE_NOTE,
-    ReplyWording,
-    ReplyWordingUnavailableError,
-    collection_confirmation,
-    reply_wording,
     save_note,
 )
 
@@ -93,7 +88,6 @@ class LanguageChoice(StrEnum):
 
     USER = "user"
     FALLBACK_NO_LANGUAGE = "fallback_no_language"
-    FALLBACK_NO_WORDING = "fallback_no_wording"
     FALLBACK_NO_NOTE = "fallback_no_note"
 
 
@@ -194,43 +188,6 @@ class SaveConfirmer:
         )
         return replace(confirmation, note_problem=problem)
 
-    async def confirm_collection(
-        self,
-        *,
-        recipient_id: str | None,
-        language: str | None,
-        collection: str,
-        source_message_id: str | None,
-        last_user_message_at: datetime,
-    ) -> Confirmation:
-        """Tell the user which collection their item is in, when no save confirmation will.
-
-        Sent for an item whose indexing failed for good (decision record 0018),
-        quoting the message it was saved with.
-
-        Args:
-            recipient_id: The user's id on the item's platform.
-            language: The user's language from their profile; `None` while unknown.
-            collection: The collection the user named for the item.
-            source_message_id: The item's `source_message_id`, the message to
-                reply to; `None` sends a plain message.
-            last_user_message_at: When the user sent the share.
-
-        Returns:
-            Whether the confirmation was sent, skipped or failed.
-        """
-        if recipient_id is None:
-            return Confirmation(ConfirmationStatus.SKIPPED, SkipReason.NO_RECIPIENT)
-        used_language, choice, wording = _wording_for(language)
-        return await self._send(
-            recipient_id,
-            collection_confirmation(collection, wording),
-            source_message_id,
-            last_user_message_at,
-            used_language,
-            choice,
-        )
-
     async def _send(
         self,
         recipient_id: str,
@@ -276,16 +233,3 @@ def _note_message(
             # The note isn't empty, so the only thing `OutgoingMessage` refuses is its length.
             problem = NoteProblem.TOO_LONG
     return save_note(FALLBACK_SAVE_NOTE, collection), problem
-
-
-def _wording_for(language: str | None) -> tuple[str, LanguageChoice, ReplyWording]:
-    if language is None:
-        return FALLBACK_LANGUAGE, LanguageChoice.FALLBACK_NO_LANGUAGE, _fallback_wording()
-    try:
-        return language, LanguageChoice.USER, reply_wording(language)
-    except ReplyWordingUnavailableError:
-        return FALLBACK_LANGUAGE, LanguageChoice.FALLBACK_NO_WORDING, _fallback_wording()
-
-
-def _fallback_wording() -> ReplyWording:
-    return reply_wording(FALLBACK_LANGUAGE)

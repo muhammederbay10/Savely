@@ -110,6 +110,7 @@ from app.agent.replies.answers import AnswerMessages, AnswerSender, DeliveryRepo
 from app.agent.replies.deletion import confirms_deletion
 from app.agent.replies.messenger import MessengerError
 from app.agent.replies.templates import (
+    EMERGENCY_ERROR_TEXT,
     FALLBACK_LANGUAGE,
     ReplyWording,
     ReplyWordingUnavailableError,
@@ -153,11 +154,6 @@ RETRYABLE_ERRORS: Final = (
 FINAL_ERRORS: Final = (AgentError, ModelError)
 # Failures of the stores after sending: storing the exchange is tried again.
 STORE_ERRORS: Final = (RedisError, SQLAlchemyError)
-# Sent when no answer could be made. The model may be what failed, so it can't
-# write this line: it is fixed, and in English for every user (record 0020).
-EMERGENCY_ERROR_TEXT: Final = (
-    "Sorry, something went wrong on my side. Please try again in a few minutes."
-)
 # Timing records (`docs/development.md`, "Timing").
 RUN_TIMED_EVENT: Final = "chat_run_timed"
 PHASE_TIMED_EVENT: Final = "chat_phase_timed"
