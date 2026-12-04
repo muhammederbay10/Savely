@@ -47,7 +47,7 @@ from scripts.spikes.video_models.settings import (
     CandidateModel,
     MediaInput,
 )
-from tests.pipeline.support import assert_type_schema_with_save_note
+from tests.pipeline.support import assert_type_schema_with_reply_fields
 from tests.spikes.video_support import (
     FRAME_BYTES,
     PLACE_ANSWER,
@@ -131,7 +131,8 @@ def media_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def post_text_part(body: dict[str, Any]) -> dict[str, Any]:
-    return dict(body["messages"][1]["content"][0])
+    (text,) = [part for part in body["messages"][1]["content"] if part["type"] == "text"]
+    return dict(text)
 
 
 EXPECTED_POST_TEXT = PIPELINE_PROMPTS.extraction_input.format(
@@ -210,7 +211,7 @@ async def test_the_extraction_step_is_productions_request_for_the_type_the_model
     }
     assert post_text_part(body) == {"type": "text", "text": EXPECTED_POST_TEXT}
     schema = body["response_format"]["json_schema"]["schema"]
-    assert_type_schema_with_save_note(schema, CONTENT_TYPES.extraction_schema(type_name))
+    assert_type_schema_with_reply_fields(schema, CONTENT_TYPES.extraction_schema(type_name))
 
 
 async def test_the_label_never_reaches_a_request(tmp_path: Path) -> None:

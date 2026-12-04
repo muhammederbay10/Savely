@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.pipeline.steps.extract import DESCRIBES_POST_FIELD
 from scripts.spikes.video_models.runner import TYPE_SCHEMA_NAME
 
 FIXTURE = (
@@ -103,6 +104,25 @@ def fixture_reply(content: object = None, *, cost: object = REPLY_COST) -> httpx
     return httpx.Response(200, json=body)
 
 
+def _answering_describes_post(reply: httpx.Response) -> httpx.Response:
+    """Add `describes_post: true` to an extraction answer that is a JSON object without it.
+
+    The recorded reply and these answers predate SAV-64, which makes every
+    extraction reply answer `describes_post` (decision record 0023). Anything
+    else, such as the invalid answers some tests send, is returned unchanged.
+    """
+    try:
+        body = reply.json()
+        message = body["choices"][0]["message"]
+        answer = json.loads(message["content"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return reply
+    if not isinstance(answer, dict) or DESCRIBES_POST_FIELD in answer:
+        return reply
+    message["content"] = json.dumps({**answer, DESCRIBES_POST_FIELD: True})
+    return httpx.Response(reply.status_code, json=body, headers=reply.headers)
+
+
 def is_type_step(body: dict[str, Any]) -> bool:
     """Whether a chat completion request is the type step's."""
     return bool(body["response_format"]["json_schema"]["name"] == TYPE_SCHEMA_NAME)
@@ -140,8 +160,8 @@ class FakeOpenRouter:
                 return self.type_reply(request, body)
             return fixture_reply({"type": self.type_answer}, cost=TYPE_COST)
         if self.answer is not None:
-            return self.answer(request, body)
-        return fixture_reply(copy.deepcopy(PLACE_ANSWER))
+            return _answering_describes_post(self.answer(request, body))
+        return _answering_describes_post(fixture_reply(copy.deepcopy(PLACE_ANSWER)))
 
     def transport(self) -> httpx.MockTransport:
         """Return an httpx transport that sends every request here."""

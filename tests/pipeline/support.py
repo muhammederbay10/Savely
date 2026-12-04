@@ -32,7 +32,7 @@ from app.models.base import (
 from app.pipeline.media.tools import MediaProbe, MediaTools
 from app.pipeline.prompts import PipelinePrompts
 from app.pipeline.steps.classify import IS_LIST_QUESTION_KEY, NONE_OF_THESE, TYPE_QUESTION_KEY
-from app.pipeline.steps.extract import SAVE_NOTE_FIELD
+from app.pipeline.steps.extract import DESCRIBES_POST_FIELD, SAVE_NOTE_FIELD
 from app.pipeline.vocabulary.normalize import (
     MATCH_QUESTION_KEY,
     NEW_VALUE_OPTION,
@@ -46,6 +46,10 @@ TEST_PROMPTS = PipelinePrompts(
     classify_none_option="test: none of these",
     classify_is_list_question="test: is it a list?",
     classify_input="caption={caption}\ncollection={collection}",
+    type_check_input=(
+        "caption={caption}\ncollection={collection}\n"
+        "summary={summary}\ncategory={category}\ntags={tags}"
+    ),
     extraction_system="test: extract",
     extraction_input=(
         "note_language={note_language}\ncollection={collection}\ncaption={caption}\n"
@@ -53,6 +57,7 @@ TEST_PROMPTS = PipelinePrompts(
     ),
     save_note_description="test: the save note",
     escalation_system="test: watch the media",
+    describes_post_field="test: does it say what the post is?",
     missing_value="(none)",
     privacy_gate_question="test: is it generic?",
     vocabulary_match_question="test: same {field}?",
@@ -83,6 +88,8 @@ class ScriptedClassifier:
 
     Attributes:
         content_type: The option the type question picks.
+        checked_type: The option the type check (the type question asked
+            again, without is-list) picks; `None` picks `content_type` again.
         is_list_probability: The probability of yes for is-list.
         generic_probability: The privacy gate's probability of "generic", by wording.
         default_generic_probability: The gate's probability for other wording.
@@ -99,6 +106,7 @@ class ScriptedClassifier:
     """
 
     content_type: str = NONE_OF_THESE
+    checked_type: str | None = None
     is_list_probability: float = 0.1
     generic_probability: dict[str, float] = field(default_factory=dict)
     default_generic_probability: float = 0.99
@@ -124,8 +132,12 @@ class ScriptedClassifier:
         if self.before_decide is not None:
             hook, self.before_decide = self.before_decide, None
             await hook()
+        checking = all(question.key != IS_LIST_QUESTION_KEY for question in questions)
         return DecisionResult(
-            answers={question.key: self._answer(state, question) for question in questions},
+            answers={
+                question.key: self._answer(state, question, checking=checking)
+                for question in questions
+            },
             model=DECISION_MODEL,
             cost_usd=self.cost_usd,
         )
@@ -133,15 +145,14 @@ class ScriptedClassifier:
     def asked_keys(self) -> list[str]:
         return [question.key for _, questions in self.calls for question in questions]
 
-    def _answer(self, state: Sequence[ContentPart], question: Question) -> Answer:
+    def _answer(
+        self, state: Sequence[ContentPart], question: Question, *, checking: bool
+    ) -> Answer:
         if question.key in self.unanswered:
             return Unanswered(reason="refused")
         if question.key == TYPE_QUESTION_KEY:
-            return ChoiceAnswer(
-                choice=self.content_type,
-                probabilities={self.content_type: 0.9},
-                confidence=0.9,
-            )
+            choice = self.checked_type if checking and self.checked_type else self.content_type
+            return ChoiceAnswer(choice=choice, probabilities={choice: 0.9}, confidence=0.9)
         if question.key == IS_LIST_QUESTION_KEY:
             return YesNoAnswer(probability_yes=self.is_list_probability, confidence=None)
         wording = _wording(state)
@@ -240,11 +251,12 @@ def structured_reply(
     save_note: str | None = SAVE_NOTE,
     model: str = TEXT_MODEL,
     cost_usd: float | None = 0.0002,
+    describes_post: bool = True,
 ) -> GenerationResult:
-    """An extraction reply: the type's document, with the save note the model wrote next to it."""
+    """An extraction reply: the type's document, with the save note and `describes_post`."""
     return GenerationResult(
         text="",
-        structured={**document, SAVE_NOTE_FIELD: save_note},
+        structured={**document, SAVE_NOTE_FIELD: save_note, DESCRIBES_POST_FIELD: describes_post},
         tool_calls=(),
         finish_reason="stop",
         model=model,
@@ -256,21 +268,28 @@ def _schema_fields(schema: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]
     return dict(schema["properties"]), list(schema["required"])
 
 
-def assert_type_schema_with_save_note(sent: Mapping[str, Any], schema: type[Extraction]) -> None:
-    """Check that the JSON schema sent is the type's, plus the save note added last."""
+def assert_type_schema_with_reply_fields(sent: Mapping[str, Any], schema: type[Extraction]) -> None:
+    """Check that the JSON schema sent is the type's, then the save note and `describes_post`."""
     properties, required = _schema_fields(sent)
-    assert required.pop() == SAVE_NOTE_FIELD
-    del properties[SAVE_NOTE_FIELD]
-    assert (properties, required) == _schema_fields(schema.model_json_schema())
+    reply_fields = [SAVE_NOTE_FIELD, DESCRIBES_POST_FIELD]
+    assert required[-len(reply_fields) :] == reply_fields
+    for name in reply_fields:
+        del properties[name]
+    assert (properties, required[: -len(reply_fields)]) == _schema_fields(
+        schema.model_json_schema()
+    )
 
 
 def reply_without_save_note(
     document: Mapping[str, object], *, model: str = TEXT_MODEL, cost_usd: float | None = 0.0002
 ) -> GenerationResult:
-    """An extraction reply whose JSON leaves the `save_note` key out altogether."""
+    """An extraction reply whose JSON leaves the `save_note` key out altogether.
+
+    It still answers `describes_post` (true), which every reply must.
+    """
     return GenerationResult(
         text="",
-        structured=dict(document),
+        structured={**document, DESCRIBES_POST_FIELD: True},
         tool_calls=(),
         finish_reason="stop",
         model=model,
@@ -399,5 +418,8 @@ def pipeline_settings(**overrides: object) -> PipelineSettings:
         "indexing_stale_after_seconds": 300,
         "indexing_sweep_batch_size": 10,
         "indexing_job_timeout_seconds": 60,
+        # Below every recording allowance the tests set (down to 0.1 s).
+        "failure_notice_timeout_seconds": 0.05,
+        "failure_notice_max_output_tokens": 400,
     }
     return PipelineSettings(_env_file=None, **{**values, **overrides})  # type: ignore[arg-type]

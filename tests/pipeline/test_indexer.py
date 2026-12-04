@@ -14,16 +14,18 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.replies.messenger import OutgoingMessage, SendResult
+from app.agent.replies.templates import EMERGENCY_ERROR_TEXT
 from app.db.models import EnrichmentRun, ItemStatus, SavedItem, Vocabulary
 from app.logging_config import configure_logging
 from app.models.base import TranscriptionAttempt, YesNoAnswer
-from app.models.errors import ModelUnavailableError
+from app.models.errors import ModelCreditsError, ModelUnavailableError
 from app.pipeline.indexer import IndexOutcome, RetryLaterError
 from app.pipeline.media.tools import MediaProbe
 from app.pipeline.recovery.runs import Step, confirmation_started
 from app.pipeline.steps.classify import NONE_OF_THESE
 from app.types.registry import UnknownContentTypeError
 from tests.pipeline.harness import MAX_TRIES, Pipeline, add_item, add_user, load
+from tests.pipeline.notices import NoticeModel, notice_text
 from tests.pipeline.support import (
     ESCALATION_MODEL,
     FALLBACK_STT_MODEL,
@@ -41,6 +43,8 @@ from tests.pipeline.support import (
 )
 
 SILENT = MediaProbe(has_video=True, has_audio=False, duration_seconds=9)
+# A caption the text model reads, so a test about later steps never needs the video model.
+CAPTION = "Synthetic car review"
 IMAGE = MediaProbe(has_video=True, has_audio=False, duration_seconds=None)
 
 
@@ -140,7 +144,7 @@ async def test_a_movie_list_post_keeps_every_movie_and_skips_speech_to_text(
     assert runs["classify"].output["is_list"] is True
 
 
-async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_model(
+async def test_a_silent_reel_with_no_caption_skips_speech_to_text_and_the_text_model(
     pipeline: Pipeline, caplog: pytest.LogCaptureFixture
 ) -> None:
     pipeline.classifier.content_type = "place"
@@ -150,7 +154,6 @@ async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_mod
     }
     pipeline.tools.probe_result = SILENT
     pipeline.script(
-        extractions=[structured_reply(place_extraction(category="cafe"))],
         escalations=[
             structured_reply(
                 place_extraction(("Sign Café", None), category="cafe"),
@@ -173,11 +176,14 @@ async def test_a_silent_reel_skips_speech_to_text_and_escalates_to_the_video_mod
     runs = await runs_of(pipeline, item_id)
     assert runs["transcribe"].output["outcome"] == "no_audio_track"
     assert runs["extract"].output["escalation"] == "found"
+    assert runs["extract"].output["escalation_reason"] == "no_text"
+    assert pipeline.text_model.requests == []
     indexed = next(record for record in caplog.records if record.message == "saved_item_indexed")
     assert indexed.escalated is True
-    # Text model, escalation, and three decisions: the type, and the privacy gate
-    # of the new category and tag. The fake embedder reports no charge.
-    assert indexed.cost_usd == pytest.approx(0.0002 + 0.004 + 3 * 0.0001)
+    # With no caption and no speech the text model is skipped (SAV-64): the
+    # escalation, and three decisions: the type, and the privacy gate of the new
+    # category and tag. The fake embedder reports no charge.
+    assert indexed.cost_usd == pytest.approx(0.004 + 3 * 0.0001)
     # The fake embedder's unpriced calls: one for normalization's new category and
     # tag together, one for the item.
     assert indexed.unpriced_model_calls == 2
@@ -355,7 +361,7 @@ async def test_the_confirmation_is_marked_started_before_it_is_sent(pipeline: Pi
         extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
     messenger.item_id = item_id
 
     await pipeline.indexer().index(user_id, item_id)
@@ -374,7 +380,7 @@ async def test_a_user_without_a_known_language_is_confirmed_in_english(
         extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions, language=None)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     await pipeline.indexer().index(user_id, item_id)
 
@@ -524,28 +530,11 @@ async def test_an_item_whose_tries_are_spent_is_failed_without_any_step(
     assert pipeline.text_model.requests == []
 
 
-# --- A named collection is confirmed even when indexing fails for good (SAV-39) ---------
+# --- An item that fails for good gets one failure notice (SAV-39, SAV-46) ---------------
+# The cases of SAV-46 are in tests/pipeline/test_failed_save_notices.py.
 
 
-async def test_a_named_item_whose_indexing_fails_gets_one_collection_confirmation(
-    pipeline: Pipeline,
-) -> None:
-    user_id = await add_user(pipeline.sessions, language="tr")
-    item_id = await add_item(
-        pipeline.sessions, pipeline, capture_event(user_id, media_url=None), collection="Filmler"
-    )
-
-    outcome = await pipeline.indexer().index(user_id, item_id)
-    again = await pipeline.indexer().index(user_id, item_id)
-
-    assert (outcome, again) == (IndexOutcome.FAILED, IndexOutcome.NOT_PENDING)
-    assert [text for _, text in pipeline.messenger.sent] == ["Filmler koleksiyonuna kaydedildi"]
-    confirm = (await runs_of(pipeline, item_id))["confirm"]
-    assert confirm.status == "done"
-    assert confirm.output["after_failure"] is True
-
-
-async def test_a_named_item_whose_tries_are_spent_gets_one_collection_confirmation(
+async def test_a_named_item_whose_tries_are_spent_gets_one_notice_naming_its_collection(
     pipeline: Pipeline,
 ) -> None:
     user_id = await add_user(pipeline.sessions)
@@ -558,16 +547,31 @@ async def test_a_named_item_whose_tries_are_spent_gets_one_collection_confirmati
     outcome = await pipeline.indexer(max_tries=MAX_TRIES).index(user_id, item_id)
 
     assert outcome is IndexOutcome.FAILED
-    assert [text for _, text in pipeline.messenger.sent] == ["Saved to Food"]
+    assert [text for _, text in pipeline.messenger.sent] == [notice_text("en", "Food")]
+    confirm = (await runs_of(pipeline, item_id))["confirm"]
+    assert (confirm.status, confirm.output["after_failure"]) == ("done", True)
 
 
-async def test_an_item_without_a_collection_that_fails_sends_nothing(pipeline: Pipeline) -> None:
-    user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, media_url=None))
+async def test_a_failed_notice_model_sends_the_generic_error_line_instead(
+    pipeline: Pipeline,
+) -> None:
+    pipeline.notice_model = NoticeModel(
+        [ModelCreditsError("generate failed: HTTP 402", operation="generate", model="fake/notice")]
+    )
+    user_id = await add_user(pipeline.sessions, language="tr")
+    item_id = await add_item(
+        pipeline.sessions, pipeline, capture_event(user_id, media_url=None), collection="Filmler"
+    )
 
     assert await pipeline.indexer().index(user_id, item_id) is IndexOutcome.FAILED
-    assert pipeline.messenger.sent == []
-    assert "confirm" not in await runs_of(pipeline, item_id)
+
+    assert [text for _, text in pipeline.messenger.sent] == [EMERGENCY_ERROR_TEXT]
+    confirm = (await runs_of(pipeline, item_id))["confirm"]
+    assert confirm.status == "done"
+    assert (confirm.output["notice_source"], confirm.output["notice_problem"]) == (
+        "generic_error",
+        "model_error",
+    )
 
 
 async def test_a_named_item_that_recovers_after_a_retry_gets_only_its_save_confirmation(
@@ -580,7 +584,8 @@ async def test_a_named_item_that_recovers_after_a_retry_gets_only_its_save_confi
         extractions=[outage, structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id), collection="Food")
+    event = capture_event(user_id, caption=CAPTION)
+    item_id = await add_item(pipeline.sessions, pipeline, event, collection="Food")
 
     with pytest.raises(RetryLaterError):
         await pipeline.indexer().index(user_id, item_id)

@@ -48,7 +48,7 @@
 ### Extraction and the escalation
 
 17. The text model gets the collection hint, the caption and the transcript, and the schema the registry gives for the type, or the shared schema for an item with no built-in type. A reply that breaks the schema fails the step; the error names where, never what.
-18. **The escalation** runs when the type has a resolver and the text named no entity. `google/gemini-2.5-flash` gets the stored video or image with the same schema. Its answer is used when it names an entity. (Changed by SAV-49: it is also used when it names none but lists a mention that says something, such as an unnamed venue with its area; see [record 0017](0017-filters-from-extracted-values.md#update-the-video-models-unnamed-answer-is-kept-sav-49-1-dec-2026).)
+18. **The escalation** runs when the type has a resolver and the text named no entity. `google/gemini-2.5-flash` gets the stored video or image with the same schema. Its answer is used when it names an entity. (Changed by SAV-49: it is also used when it names none but lists a mention that says something, such as an unnamed venue with its area; see [record 0017](0017-filters-from-extracted-values.md#update-the-video-models-unnamed-answer-is-kept-sav-49-1-dec-2026). Changed again by SAV-64: the video model is asked whenever the text isn't enough, for any post, and a description without a name is kept; see [record 0023](0023-video-model-when-text-is-not-enough.md).)
 19. **Logs** hold, per indexed item, the type, whether it was escalated, and the cost of its model calls, with the number of calls that reported no charge. The escalation rate and the cost per item are read from them.
 
 ### Normalization

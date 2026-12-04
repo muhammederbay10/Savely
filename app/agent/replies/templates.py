@@ -13,9 +13,10 @@ the "which one?" question and import progress (`docs/ARCHITECTURE.md` §3.1
 and §3.3, decision record 0018). They are sent around a save, not as the
 answer to a question. Everything the bot says in a chat answer, the "delete my
 data" question and its "done" message included, is written by the response
-agent in the user's language (decision record 0020). The one fixed line in
-chat is the English error message the chat worker sends when the model itself
-failed (`app.agent.chat`).
+agent in the user's language (decision record 0020). The one fixed line
+outside the save flow's wording is the English error message
+(`EMERGENCY_ERROR_TEXT`), sent by the chat worker, and in place of a failed-save
+notice, when the model itself failed (SAV-46).
 
 **Caller contract.** Every fixed-wording template takes a `ReplyWording`: the
 bot's own words in the user's language. Get it with
@@ -38,6 +39,14 @@ from dataclasses import dataclass, fields
 from typing import Final
 
 from app.agent.replies.messenger import MAX_QUICK_REPLIES, OutgoingMessage, QuickReply
+
+# Sent when the model that would write a message failed: a chat answer, or the
+# notice of a failed save (SAV-46). The model may be what failed, so it can't
+# write this line: it is fixed, and in English for every user (record 0020).
+EMERGENCY_ERROR_TEXT: Final = (
+    "Sorry, something went wrong on my side. Please try again in a few minutes."
+)
+
 
 # Joins the parts of one line ("Saved: Kronotrop, a café in Bebek · 📁 Food").
 # The middle dot is the bot's own layout, used in every language.

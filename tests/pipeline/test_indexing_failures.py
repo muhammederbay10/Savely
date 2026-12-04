@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.db.models import EnrichmentRun, ItemStatus
 from app.models.clients.transcriber import OpenRouterTranscriber
 from app.models.errors import ModelCreditsError, ModelUnavailableError
+from app.models.fakes import FakeGenerator
 from app.models.openrouter.transport import OpenRouterTransport, RetryPolicy, build_http_client
 from app.pipeline.indexer import IndexOutcome, RetryLaterError
 from app.pipeline.recovery.runs import Step
@@ -36,6 +37,7 @@ from tests.models.support import (
 )
 from tests.pipeline.harness import MAX_TRIES, Pipeline, add_item, add_user, load
 from tests.pipeline.support import (
+    ESCALATION_MODEL,
     FALLBACK_STT_MODEL,
     PRIMARY_STT_MODEL,
     capture_event,
@@ -98,8 +100,8 @@ async def runs_of(pipeline: Pipeline, item_id: uuid.UUID) -> dict[str, Enrichmen
         return {run.step: run for run in rows.scalars()}
 
 
-def extraction_input(pipeline: Pipeline) -> str:
-    return " ".join(str(message.content) for message in pipeline.text_model.requests[0].messages)
+def extraction_input(model: FakeGenerator) -> str:
+    return " ".join(str(message.content) for message in model.requests[0].messages)
 
 
 def error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -213,7 +215,10 @@ async def test_out_of_credits_at_extraction_fails_the_item_and_keeps_the_finishe
         Step.CLASSIFY: "done",
         Step.TRANSCRIBE: "done",
         Step.EXTRACT: "failed",
+        # The failure notice (SAV-46), not a save confirmation.
+        Step.CONFIRM: "done",
     }
+    assert runs[Step.CONFIRM].output["after_failure"] is True
 
 
 # --- A transcription failure that isn't credits doesn't fail the save ----------------
@@ -223,10 +228,11 @@ async def test_a_transcription_that_fails_on_both_models_still_saves_the_item_wi
     pipeline: Pipeline, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="app.pipeline")
+    # With no caption either, the post has no text, so the video model extracts it (SAV-64).
     pipeline.script(
         transcripts=[outage("transcribe")],
         fallback_transcripts=[outage("transcribe")],
-        extractions=[structured_reply(open_extraction())],
+        escalations=[structured_reply(open_extraction(), model=ESCALATION_MODEL)],
     )
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
@@ -245,7 +251,8 @@ async def test_a_transcription_that_fails_on_both_models_still_saves_the_item_wi
     assert transcribe.output is not None
     assert (transcribe.output["outcome"], transcribe.output["has_speech"]) == ("failed", False)
     assert [run.status for step, run in runs.items() if step != Step.TRANSCRIBE] == ["done"] * 6
-    assert "transcript=(none)" in extraction_input(pipeline)
+    assert "transcript=(none)" in extraction_input(pipeline.escalation_model)
+    assert pipeline.text_model.requests == []
     assert pipeline.messenger.sent != []
     failed = next(r for r in caplog.records if r.getMessage() == "transcription_failed")
     assert failed.levelno == logging.WARNING
@@ -259,7 +266,7 @@ async def test_no_words_then_a_fallback_error_saves_the_item_and_records_a_failu
     pipeline.script(
         transcripts=[transcript("")],
         fallback_transcripts=[outage("transcribe")],
-        extractions=[structured_reply(open_extraction())],
+        escalations=[structured_reply(open_extraction(), model=ESCALATION_MODEL)],
     )
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
@@ -277,10 +284,12 @@ async def test_no_words_then_a_fallback_error_saves_the_item_and_records_a_failu
 async def test_a_failed_transcription_is_asked_again_when_a_later_failure_runs_the_job_again(
     pipeline: Pipeline,
 ) -> None:
+    # The first run has no text, so it asks the video model; the second has speech.
     pipeline.script(
         transcripts=[outage("transcribe"), transcript("synthetic speech")],
         fallback_transcripts=[outage("transcribe")],
-        extractions=[outage("generate"), structured_reply(open_extraction())],
+        escalations=[outage("generate")],
+        extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
