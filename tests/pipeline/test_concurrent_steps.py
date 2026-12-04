@@ -337,16 +337,12 @@ async def test_deleting_the_user_while_both_steps_run_stops_them_and_ends_the_jo
 # --- Out of credits while the other step waits for the owner's row lock -----------
 #
 # Isolated Postgres, real connections. The owner's row is locked (as "delete my
-# data" does) so that the other step blocks while writing its result; the run's
-# deadline then stops that wait. The lock is released as soon as Postgres shows
-# the wait stopped, well inside the recording allowance. The stopped step's
-# connection is only cleaned up once the lock is free, so the run records its
-# failure after that.
+# data" does) so that the other step blocks while writing its result; the test
+# then ends the run's deadline, which stops that wait. The lock is released as
+# soon as Postgres shows the wait stopped, well inside the recording allowance.
+# The stopped step's connection is only cleaned up once the lock is free, so the
+# run records its failure after that.
 
-# The run's deadline: long enough for the steps to meet, short for the test.
-LOCKED_RUN_DEADLINE_SECONDS = 2.0
-# How long to wait for the deadline to stop the step's wait for the lock.
-DEADLINE_WAIT_SECONDS = LOCKED_RUN_DEADLINE_SECONDS + MEETING_SECONDS
 # How often Postgres is asked who waits for a lock.
 POLL_SECONDS = 0.02
 
@@ -383,11 +379,45 @@ async def lock_waiters(engine: AsyncEngine) -> frozenset[int]:
 async def no_longer_waiting(engine: AsyncEngine, backends: frozenset[int]) -> None:
     """Return once none of `backends` waits for a row lock any more."""
     async with engine.connect() as connection:
-        for _ in range(int(DEADLINE_WAIT_SECONDS / POLL_SECONDS)):
+        for _ in range(int(MEETING_SECONDS / POLL_SECONDS)):
             if not backends & frozenset((await connection.execute(_LOCK_WAITERS)).scalars()):
                 return
             await asyncio.sleep(POLL_SECONDS)
     raise AssertionError("the run's deadline did not stop the wait for the owner's row lock")
+
+
+class RunDeadline:
+    """The run's deadline, ended by the test once the steps met, not after a fixed time.
+
+    A fixed deadline must outlast the steps meeting at the owner's lock. On a
+    busy machine it sometimes did not, and stopped the run before the step that
+    ends it had failed (SAV-80). Unless the test ends it, the harness's deadline
+    is longer than `RUN_LIMIT_SECONDS`, so a run that is never ended counts as hung.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._deadlines: list[asyncio.Timeout] = []
+        start = asyncio.timeout
+
+        def recorded(delay: float | None) -> asyncio.Timeout:
+            deadline = start(delay)
+            self._deadlines.append(deadline)
+            return deadline
+
+        # The indexer starts its run deadline with `asyncio.timeout`.
+        monkeypatch.setattr(asyncio, "timeout", recorded)
+
+    def end_once_seen(self) -> None:
+        """End the run's deadline once the calling step has ended and the run has seen it.
+
+        The run waits for the step through a done callback added before the step
+        started. Done callbacks are scheduled in the order they were added, so
+        the run wakes and keeps the step's error before the deadline's end is handled.
+        """
+        (run_deadline,) = self._deadlines
+        step = asyncio.current_task()
+        assert step is not None
+        step.add_done_callback(lambda _: run_deadline.reschedule(asyncio.get_running_loop().time()))
 
 
 @dataclass
@@ -429,13 +459,14 @@ class LockedOwner:
 
 
 async def test_out_of_credits_at_classify_fails_the_item_while_speech_waits_for_the_owner_lock(
-    committed_pipeline: Pipeline, committed_engine: AsyncEngine
+    committed_pipeline: Pipeline, committed_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pipeline = committed_pipeline
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
     speech = gate_speech(pipeline, released=False)
     owner = LockedOwner.of(committed_engine, user_id)
+    deadline = RunDeadline(monkeypatch)
 
     async def run_out_of_credits_while_speech_writes() -> None:
         await owner.lock()
@@ -443,13 +474,12 @@ async def test_out_of_credits_at_classify_fails_the_item_while_speech_waits_for_
         speech.release.set()
         # Speech-to-text finished and waits for the lock to write its result.
         await owner.step_waits()
+        deadline.end_once_seen()
         raise credits_error("decide")
 
     pipeline.classifier.before_decide = run_out_of_credits_while_speech_writes
     try:
-        outcome = await index(
-            pipeline, user_id, item_id, run_deadline_seconds=LOCKED_RUN_DEADLINE_SECONDS
-        )
+        outcome = await index(pipeline, user_id, item_id)
     finally:
         await owner.close()
     again = await index(pipeline, user_id, item_id)
@@ -468,31 +498,31 @@ async def test_out_of_credits_at_classify_fails_the_item_while_speech_waits_for_
 class CreditsWhenClassifyWaits(FakeTranscriber):
     """A speech model that runs out of credits once classify waits for the owner lock."""
 
-    def __init__(self, owner: LockedOwner) -> None:
+    def __init__(self, owner: LockedOwner, deadline: RunDeadline) -> None:
         super().__init__([])
         self.owner = owner
+        self.deadline = deadline
 
     async def transcribe(self, audio: Audio) -> Transcript:
         await asyncio.wait_for(self.owner.locked.wait(), MEETING_SECONDS)
         await self.owner.step_waits()
+        self.deadline.end_once_seen()
         raise credits_error("transcribe")
 
 
 async def test_out_of_credits_in_speech_to_text_fails_the_item_while_classify_waits_for_the_lock(
-    committed_pipeline: Pipeline, committed_engine: AsyncEngine
+    committed_pipeline: Pipeline, committed_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pipeline = committed_pipeline
     user_id = await add_user(pipeline.sessions)
     item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
     owner = LockedOwner.of(committed_engine, user_id)
-    pipeline.primary_stt = CreditsWhenClassifyWaits(owner)
+    pipeline.primary_stt = CreditsWhenClassifyWaits(owner, RunDeadline(monkeypatch))
     # Classify takes the lock and goes on: it finishes and waits for the lock to write.
     pipeline.classifier.before_decide = owner.lock
 
     try:
-        outcome = await index(
-            pipeline, user_id, item_id, run_deadline_seconds=LOCKED_RUN_DEADLINE_SECONDS
-        )
+        outcome = await index(pipeline, user_id, item_id)
     finally:
         await owner.close()
     again = await index(pipeline, user_id, item_id)
