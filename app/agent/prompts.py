@@ -22,6 +22,7 @@ _PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     "working_set_searches": frozenset({"searches"}),
     "answer_too_long": frozenset({"max_bytes"}),
     "answer_cut_off": frozenset({"max_results"}),
+    "outside_area": frozenset({"item_ids"}),
     "deletion_wording_invalid": frozenset({"max_characters"}),
     "deletion_wording_unclear": frozenset({"minutes"}),
     "deletion_time_limit_check": frozenset({"minutes"}),
@@ -49,6 +50,8 @@ class AgentPrompts:
         missing_notice: Sent back when the answer leaves out a required notice.
         outcome_mismatch: Sent back when the answer's `outcome` does not match
             its `item_ids`, e.g. it says it shows results but lists none.
+        outside_area: Sent back when the turn searched an area and `item_ids`
+            lists items no search found in it; `{item_ids}` names them.
         answer_now: Starts the answer step: the model writes its final answer
             in the answer format and may not call tools.
         answer_cut_off: Sent back when the answer was cut off at the output
@@ -78,6 +81,7 @@ class AgentPrompts:
     unknown_items: str
     missing_notice: str
     outcome_mismatch: str
+    outside_area: str
     answer_too_long: str
     answer_now: str
     answer_cut_off: str
@@ -127,9 +131,10 @@ def _placeholders(field_name: str, template: str) -> frozenset[str]:
 # one answer sends and asks again after a cut-off answer (SAV-38 live check). 2026-12-01.1
 # has the model write the deletion question in the user's language, drops the wording
 # translation and asks again after a reply cut off by its reasoning (SAV-55, record 0020).
-# Change the version with any change to the wording.
+# 2026-12-02.1 lists only saves in an asked area as matches and others as marked extras
+# (SAV-42). Change the version with any change to the wording.
 AGENT_PROMPTS: Final = AgentPrompts(
-    version="2026-12-01.1",
+    version="2026-12-02.1",
     system=(
         "You are Savely, a chat assistant for the posts this user saved. You answer only "
         "from their own saves, and only through the tools: never invent an item, a place, a "
@@ -144,12 +149,21 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "- Reply in the language of the user's latest message, whatever it is, in one or "
         "two short sentences. Set `language` to its BCP 47 tag, e.g. 'en', 'tr', 'ja'. "
         "Everything the user reads is written by you, in that language.\n"
-        "- List at most {max_results} items to show in `item_ids`, best first, using only "
-        "ids the tools returned or the user's last results. They are sent as replies that "
-        "quote each saved post, with its link; do not repeat names or links in `reply`. "
-        "The other results are kept, in order, for 'show more': if there are more, say so "
-        "and that the user can ask for more.\n"
+        "- List at most {max_results} items to show in `item_ids` and `extra_item_ids` "
+        "together, best first, using only ids the tools returned or the user's last "
+        "results. They are sent as replies that quote each saved post, with its link and "
+        "where it is; do not repeat names or links in `reply`. The other results are kept, "
+        "in order, for 'show more': if there are more, say so and that the user can ask "
+        "for more.\n"
         "- If nothing was found, say so plainly. Nothing found is often the true answer.\n"
+        "- When the user asks about an area, search every area they named in your first "
+        "search, at once, as the user wrote them. A search with an area says for each "
+        "result whether it is `in_area`. Only those of the user's areas go in `item_ids`, "
+        "and only they count as in that area in `reply`. A later search of a wider or "
+        "another area, or one without an area, finds other saves, never matches. If you "
+        "also show other saves, put them in `extra_item_ids` and say in `reply` that they "
+        "are not in that area: where each is, from its `area`, or that it has no area "
+        "saved. If none is in the area, say so first, with `outcome` 'no_results'.\n"
         "- Set `outcome`: 'results' when the reply shows the items in `item_ids`, which "
         "must not be empty; 'no_results' when a search found nothing that matches, with an "
         "empty `item_ids`; 'other' for anything else, such as a question to the user. A "
@@ -195,7 +209,7 @@ AGENT_PROMPTS: Final = AgentPrompts(
     ),
     invalid_answer=(
         "Your answer did not follow the answer format. Answer again with `language`, "
-        "`reply`, `notice`, `item_ids` and `outcome` only."
+        "`reply`, `notice`, `item_ids`, `extra_item_ids` and `outcome` only."
     ),
     unknown_items=(
         "Your answer listed items that no tool returned. Answer again, listing only ids "
@@ -209,6 +223,12 @@ AGENT_PROMPTS: Final = AgentPrompts(
         "Your `outcome` does not match `item_ids`: 'results' needs the items you show, and "
         "'no_results' lists none. If you have not searched yet, search with the tools now; "
         "then answer again, saying plainly if nothing was found."
+    ),
+    outside_area=(
+        "These items are not in the area the user asked about: {item_ids}. Answer again: "
+        "`item_ids` lists only results that are `in_area` in a search of the user's own "
+        "area, not of a wider one. Put other saves in `extra_item_ids` and say in `reply` "
+        "that they are not in that area."
     ),
     answer_too_long=(
         "Your `reply` and `notice` together are longer than one message allows "

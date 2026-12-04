@@ -92,3 +92,22 @@ Muhammed decided all nine questions in chat on 2026-11-20 ("Approve all nine"). 
 - **Leaving the cap to the model only:** the model ignored the old prompt's cap; the code must not trust it.
 
 **Consequences.** "Show more" can list search results the answer chose not to show. `maxItems` in the answer format is checked only by the opt-in live run; if the pinned provider ignores it, the code's cap and the retry still hold. A turn makes at most `AGENT_MAX_STEPS` + 1 text-model calls (plus the wording translation).
+
+## Update: area answers (SAV-42, 2 Dec 2026)
+
+**Context.** In the 26–27 Nov Instagram retest (`main` at `2b3e84c`), "places in Kadıköy" found one save. The model then searched more widely and listed four, "best match first", as if all were in Kadıköy: one had no area saved and one said "İstanbul". Nothing told the model which results were in the area. Without a resolver every result's `area` was empty, a wider search's results looked like any others, L2's widened results weren't marked one by one, and the answer check accepted any item a tool had returned.
+
+**Decision.**
+- **Each result says where it is**: the linked place's narrowest address level, or else the post's area hints. A search with an area filter marks each result `in_area` (`SearchResult.in_area`, with the normalized `area`, and `ToolOutcome.area_matches`). Strict results are in the area; an L2 result is only when it is fully indexed and its own place or hint has the area (one more query, only when L2 found some). A save whose indexing stopped or is still running may hold extracted fields nobody confirmed, so it is never in the area, even when they name it.
+- **The answer has `extra_item_ids`.** When a turn searched an area, `item_ids` may only hold results found in an asked area. Anything else is sent back once (`outside_area`, asked again in the answer step) and may only be shown as an extra, which the reply must describe as not in the area. No match is `no_results`, with or without extras.
+- **The asked areas are those of the first step that searched an area.** Several areas the user named ("Kadıköy or Moda") are searched together in that step and all count. A later search of another area ("İstanbul" after "Kadıköy") is the model widening the search, exactly the retest's failure, so its results are never matches. Areas compare by their spelling form (`spelling_form`), so a later search of the same area in another spelling still counts. An area search that runs out of its time budget, while normalizing, embedding or before strict retrieval returns, still names its area (as written, if normalization didn't finish) with no confirmed match, so it sets the boundary too and a later wider search can't supply matches (review 01a235f3).
+- **Extras come after the matches**, within `AGENT_MAX_RESULTS_PER_ANSWER`, and are never kept for "show more". After an area search only its in-area results feed "show more". The last results' unseen items feed "show more" only when the turn ran no search and the answer continues them, so a new search (a zero-match "Moda" answer showing one old result as an extra) never leaves the others waiting as matches.
+- The words stay the model's, in the user's language (record 0020). The quoted lines show each save's area with no words of the bot's own. Prompt `2026-12-02.1`.
+
+**Alternatives considered.**
+- **Forbidding wider searches:** loses honest "closest results" offered as extras, which the ticket allows.
+- **A fixed "outside the area" label:** a fixed wording table, against record 0020.
+- **Finding the user's area in the message text:** fragile across languages, inflections and typos ("Kadıköy'deki", "kadikoy").
+- **Every area search of a turn counts:** that accepts the model's own city search, the bug itself.
+
+**Consequences.** One more indexed query per area search, only when L2 found results. A wrongly grouped answer costs one more text-model call within `AGENT_MAX_STEPS`. An area the user adds only in a later step of the same turn counts as wider; the prompt asks the model to search all named areas at once. In a turn that searched an area, results of an unrelated search in the same message (for example movies) can only be extras. Extras beyond the cap are dropped, not kept. No labeled answer set exists yet (SAV-19/20), so the prompt change has no before/after scores; the opt-in live check (`tests/live/test_area_answers_live.py`) is the real-model evidence.

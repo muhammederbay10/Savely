@@ -818,6 +818,29 @@ Then check real reels end to end (the ticket asks for at least five, of differen
 
 Post on SAV-45: the tested SHA, `TEXT_MODEL` and its provider, each live case's note (they are invented posts), and for the real reels each note with its kind and language; never a private caption or the user's messages.
 
+### Live area answer check
+
+`tests/live/test_area_answers_live.py` checks that the **real response agent** lists only saves in the asked area as matches and marks any others as not in it (SAV-42, decision record 0015, "Update: area answers"). It asks three questions, three runs each, each against its own synthetic user. Each user has one save in the area (none for Moda), one with no area saved, and one in the wider city only:
+
+| Question | Language | Expected grouping |
+|---|---|---|
+| "places in Kadıköy" | English | The Kadıköy save first, and the reply counts only it as in Kadıköy. Any other save comes after it and is described as having no area saved or as being elsewhere in İstanbul. |
+| "restaurantes que guardé en Brooklyn" | Spanish | The same, with the Brooklyn save first and New York as the wider city. |
+| "Moda'da kaydettiğim kafeler" | Turkish | The reply first says plainly that no save is in Moda. Any save it shows is marked as not in Moda. |
+
+The text model and search's decision model are real, from the same settings as production; the saves are synthetic and embeddings are offline. Code checks that every run answers and that the area's save comes before any other. The wording is the model's own in the user's language, so a person reads it: every run, passing or failing, logs one `area_case` line of JSON with `asked_area`, `intro` (the reply as sent), `shown_areas` (each shown save's area in order; `null` is no area saved), `outside_area_rejections` (how often an answer was sent back for listing a save outside the area as a match) and `model_calls`.
+
+Like the other checks it is opt-in, never runs in CI (`tests/live/test_area_answers_live_gate.py` checks this offline, and that the `area_case` line shows with these options) and is skipped without the live switch and the key. The owner runs it locally at the SHA under review, never in an agent's worktree. A run is nine agent turns and costs a few cents:
+
+```bash
+docker compose up --detach --wait db
+set -a; source .env; set +a
+LIVE_MODEL_TESTS=1 TEST_DATABASE_ADMIN_URL=postgresql+asyncpg://savely:change-me@localhost:5432/postgres \
+  pytest tests/live/test_area_answers_live.py -v --log-cli-level=INFO
+```
+
+Post on SAV-42: the tested SHA, the text and decision models and provider (`TEXT_MODEL`, `TEXT_MODEL_PROVIDER`, `DECISION_MODEL`), the passed runs per question, every `area_case` line with whether its wording matches the expected grouping, every failure, and the cost.
+
 ## Content types
 
 Every saved post gets an open **category** and **tags**, written by the text model in plain words and in any language ("restaurant", "car review", "ギターレッスン"). Nothing is picked from a list in code, and nothing is tied to a city, a country or a language (decision record 0005, SAV-26).
