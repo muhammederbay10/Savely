@@ -7,7 +7,7 @@ all three. What a job can't write (the owner's row stays locked), the
 stuck-item sweeper repairs later from Postgres. The tests hold the owner's row
 lock from another connection, as "delete my data" does. The start/retry and
 sweep tests release it at a point they choose (a run starting, a worker
-stopping); the delayed-start test holds it for a fixed 0.3 s. The runs still
+stopping); the delayed-start test holds it for a fixed 1.2 s. The runs still
 have real deadlines, so a run that should get through must finish inside its
 budget.
 
@@ -350,10 +350,13 @@ async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
     job_queue: ArqJobQueue,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # The reviewer's case: start-up waits 0.3 s, then classify hangs. With one
-    # budget, the run stops at 0.8 s, inside classify (fetch has 0.5 s to finish).
-    # With a fresh budget after start-up, it would still be in classify at 1.1 s,
-    # after arq cancels it at 1.05 s.
+    # The reviewer's case: start-up waits 1.2 s, then classify hangs. With one
+    # budget, the run stops at 2.2 s, inside classify; fetch and speech-to-text
+    # have the 1 s between to finish and record. Recording the failure, and
+    # closing its query if that ran past the allowance, then have the 0.65 s
+    # left before arq's 2.85 s limit (SAV-75). With a fresh budget after
+    # start-up, the run would still be in classify at 3.4 s, after arq cancels
+    # it: the start-up delay is longer than that 0.65 s.
     pipeline.classifier.stalled_calls = 1
     caplog.set_level("INFO", logger="app.pipeline")
 
@@ -363,11 +366,11 @@ async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
         settings,
         ingestion_redis,
         job_queue,
-        lock_seconds=0.3,
-        run_deadline_seconds=0.8,
-        recording_seconds=0.1,
-        cleanup_reserve_seconds=0.1,
-        job_timeout_seconds=1.05,
+        lock_seconds=1.2,
+        run_deadline_seconds=2.2,
+        recording_seconds=0.3,
+        cleanup_reserve_seconds=0.3,
+        job_timeout_seconds=2.85,
         max_tries=3,
     )
 
@@ -378,7 +381,9 @@ async def test_a_delayed_start_then_a_slow_step_shares_one_deadline(
     )
     assert retry.step == "classify"
     assert "IndexingDeadlineError" in retry.error
+    # Only classify was cut: the next run reused fetch and speech-to-text.
     assert pipeline.media_server.requests == 1
+    assert len(pipeline.primary_stt.calls) == 1
 
 
 # --- What a job couldn't write, a later sweep repairs ---------------------------

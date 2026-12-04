@@ -94,9 +94,9 @@ Extra keys in the manifest are ignored. Only the file name of `audio_file` is us
 
 ## `video_models`: which video model for the escalation (SAV-61)
 
-On 1 Dec 2026 OpenRouter removed `google/gemini-2.5-flash`, the escalation model, and every save that needed it failed with HTTP 404. This spike compares the candidates for `ESCALATION_MODEL` on real saves labelled by hand, of every kind: places, movies, study material, sport, music, scenery and anything else. The results and the model Muhammed chooses go into [`docs/decisions/0022-video-model.md`](../../docs/decisions/0022-video-model.md).
+On 1 Dec 2026 OpenRouter removed `google/gemini-2.5-flash`, the escalation model, and every save that needed it failed with HTTP 404. This spike compares the candidates for `ESCALATION_MODEL` on real saves labelled by hand, of every kind: places, movies, study material, sport, music, scenery and anything else. The results and the model Muhammed chooses go into [`docs/decisions/0025-video-model.md`](../../docs/decisions/0025-video-model.md).
 
-**Version A (Muhammed, 2 Dec 2026):** at most $1.50 in total, so each case runs **once** on **five candidates** (DeepSeek was dropped), over a ten-reel subset: at most 100 requests (an eleventh reel made it 110 in the run of 2 Dec). One run per case means **no consistency measurement**; the reports say so. The results and Muhammed's choice, `google/gemini-3.5-flash-lite`, are in record 0022.
+**Version A (Muhammed, 2 Dec 2026):** at most $1.50 in total, so each case runs **once** on **five candidates** (DeepSeek was dropped), over a ten-reel subset: at most 100 requests (an eleventh reel made it 110 in the run of 2 Dec). One run per case means **no consistency measurement**; the reports say so. The results and Muhammed's choice, `google/gemini-3.5-flash-lite`, are in record 0025.
 
 ### Safe by default
 

@@ -13,7 +13,7 @@ This repository currently holds the project skeleton (a FastAPI app with a healt
 - Python 3.12
 - Docker with Compose v2 (`docker compose version`)
 - `make`
-- ffmpeg, which includes ffprobe, to run the indexing worker on your machine (`brew install ffmpeg` on a Mac). The Docker image installs its own.
+- ffmpeg, which includes ffprobe, to run the indexing worker on your machine (`brew install ffmpeg` on a Mac). The Docker image installs its own, and [Tests in Docker](#tests-in-docker) runs the tests that need ffmpeg in that image without installing anything on your machine.
 
 ## Setup
 
@@ -111,7 +111,7 @@ Tests never call external services.
 
 A test that needs Postgres, Redis or ffmpeg is skipped when it is missing. Locally that is a convenience; in CI it would hide tests, so CI sets `FAIL_ON_SKIPPED_TESTS=1` and every skip except a `live` test fails the run (see [Continuous integration](#continuous-integration)).
 
-Two tests run the real `ffmpeg` and `ffprobe` on a clip they generate. They are **skipped** when the programs are not installed, and pytest lists them with the reason. Every other pipeline test uses a stand-in for them.
+Two tests run the real `ffmpeg` and `ffprobe` on a clip they generate. They are **skipped** when the programs are not installed, and pytest lists them with the reason. Every other pipeline test uses a stand-in for them. To run them without installing ffmpeg, see [Tests in Docker](#tests-in-docker).
 
 ### Database tests
 
@@ -134,6 +134,62 @@ TEST_REDIS_URL=redis://localhost:6379/0 make test
 ```
 
 The tests use new random ids for every user and job, so they never touch each other's keys, and keys they leave expire. Use a Redis that holds nothing else: one test reads every key to check that "delete my data" erased a user's texts. No worker should be reading that Redis while the tests run. Both variables can be set in the same run.
+
+### Tests in Docker
+
+The project's image installs ffmpeg and ffprobe (see the `Dockerfile`), so the tests can run in it when your machine has no ffmpeg, for example to review a change. Nothing is installed on your machine. Run the commands from the worktree under review. They read the dummy values in `.env.example` and never `.env`, and no model key reaches the container.
+
+Give the run its own Compose project and free host ports, so a stack that is already running is not touched, then build the image and check the two programs:
+
+```bash
+export COMPOSE_PROJECT_NAME=savedagent-review-sav-78        # one name per worktree
+export API_PORT=58000 POSTGRES_PORT=55432 REDIS_PORT=56379  # any free ports
+docker compose --env-file .env.example build api
+docker compose --env-file .env.example run --rm --no-deps api \
+    sh -c 'ffmpeg -version | head -n 1; ffprobe -version | head -n 1'
+```
+
+Variables set in the shell win over the ones in `.env.example`, so the three ports replace its 8000, 5432 and 6379.
+
+What runs in the container: the development tools from `pyproject.toml` go into a virtualenv in the container's `/tmp`, then pytest runs with the arguments it is given. Installing the tools needs a network connection.
+
+```bash
+RUN_TESTS=$(cat <<'EOF'
+python -m venv --system-site-packages /tmp/venv
+python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["dev"], sep="\n")' > /tmp/dev-requirements.txt
+/tmp/venv/bin/pip install --quiet --disable-pip-version-check --requirement /tmp/dev-requirements.txt
+/tmp/venv/bin/python -m pytest -p no:cacheprovider "$@"
+EOF
+)
+```
+
+The two real-media test files, with every skip turned into a failure. `--no-deps` starts no database or Redis, which these tests don't need:
+
+```bash
+docker compose --env-file .env.example run --rm --no-deps -T \
+    --volume "$PWD:/src:ro" --workdir /src --env FAIL_ON_SKIPPED_TESTS=1 \
+    api sh -ec "$RUN_TESTS" run-tests \
+    tests/pipeline/media/test_media.py tests/spikes/test_video_frames_ffmpeg.py
+```
+
+Only these two files need the container. The image has no `git`, which the CI helper tests in `tests/scripts/` run, so run the rest of the suite on your machine against this project's `db` and `redis`, on the ports above. There the two ffmpeg tests skip and every other test runs:
+
+```bash
+docker compose --env-file .env.example up --detach --wait db redis
+TEST_DATABASE_ADMIN_URL=postgresql+asyncpg://savely:change-me@localhost:55432/postgres \
+TEST_REDIS_URL=redis://localhost:56379/0 make test
+```
+
+- The worktree is mounted read-only at `/src`, so the container tests the files on disk and cannot change them. `python -m pytest` in `/src` imports `app` from there, not the copy installed in the image, and `-p no:cacheprovider` stops pytest from writing its cache.
+- The tests run as the image's `savely` user, not as root, as the worker does.
+- Like any test run, the container's pytest counts as a pytest process on a shared machine: one run at a time.
+
+When you are done, remove everything this project created: its containers, network, volumes (the test database and media) and the images it built. Other Compose projects are not touched.
+
+```bash
+docker compose --env-file .env.example down --volumes --rmi local
+docker compose ls --all --filter name="$COMPOSE_PROJECT_NAME"   # lists nothing
+```
 
 ## Continuous integration
 
@@ -572,7 +628,7 @@ To see it on your machine, make one save fail on purpose while the text model (w
 
 ## Models
 
-Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7), and the escalation model's in [0022](decisions/0022-video-model.md) (SAV-61); how the clients work is in [0010](decisions/0010-model-clients.md).
+Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7), and the escalation model's in [0025](decisions/0025-video-model.md) (SAV-61); how the clients work is in [0010](decisions/0010-model-clients.md).
 
 | Interface | Role | Model (setting) | Endpoint |
 |---|---|---|---|
@@ -664,7 +720,7 @@ The model clients read these variables through `ModelSettings` in [`app/config/m
 | `TEXT_MODEL`, `TEXT_TIMEOUT_SECONDS` | Text model id (`deepseek/deepseek-v4.1-flash`, undated: see [dated model ids](#the-deepseek-provider-pin)) and the time limit of one request, which also bounds the model-record read |
 | `TEXT_MODEL_PROVIDER` | The one provider endpoint that may serve the text model, as an OpenRouter slug (`coreweave/fp8`). Must be hosted outside China. See [The DeepSeek provider pin](#the-deepseek-provider-pin) |
 | `TEXT_MODEL_PROVIDER_NAME` | The name OpenRouter reports for that provider in a reply's routing metadata (`CoreWeave`). A reply not proven to come from it is discarded |
-| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-3.5-flash-lite`, chosen in record 0022) and the time limit of one request |
+| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-3.5-flash-lite`, chosen in record 0025) and the time limit of one request |
 | `TRANSCRIPTION_MODEL`, `TRANSCRIPTION_RESPONSE_FORMAT` | Default speech-to-text model (`microsoft/mai-transcribe-2`) and its response format: `verbose_json` (with language and timestamps) or `json` |
 | `TRANSCRIPTION_FALLBACK_MODEL`, `TRANSCRIPTION_FALLBACK_RESPONSE_FORMAT` | The model asked when the default fails or returns no words (`openai/gpt-transcribe`, which only accepts `json`) |
 | `TRANSCRIPTION_TIMEOUT_SECONDS` | Time limit of one transcription request, for either model |

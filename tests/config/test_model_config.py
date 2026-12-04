@@ -141,5 +141,5 @@ def test_env_example_lists_every_model_variable_with_a_loadable_value(
 
     assert settings.openrouter_api_key.get_secret_value() == "change-me"
     assert settings.embedding_dimension == 1024
-    # Muhammed's choice after the SAV-61 comparison (decision record 0022).
+    # Muhammed's choice after the SAV-61 comparison (decision record 0025).
     assert settings.escalation_model == "google/gemini-3.5-flash-lite"

@@ -5,6 +5,11 @@ import os
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 
+# asyncpg is imported before any test runs, though no fixture here uses it by name.
+# pytester's in-process runs put `sys.modules` back afterwards, which drops a module
+# first imported during the run, and asyncpg's compiled modules crash Python
+# (SIGSEGV) when imported a second time (SAV-72, tests/test_pytester_keeps_asyncpg.py).
+import asyncpg  # noqa: F401
 import pytest
 from arq.connections import ArqRedis
 from httpx import ASGITransport, AsyncClient
