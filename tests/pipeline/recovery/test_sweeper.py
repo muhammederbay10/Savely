@@ -8,6 +8,8 @@ can hold an owner's row lock; they are deleted afterwards.
 import asyncio
 import time
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 import pytest
@@ -27,6 +29,7 @@ from app.ingestion.jobs import (
     create_arq_redis,
     index_job_id,
 )
+from app.models.base import ContentPart, DecisionResult, Question
 from app.models.errors import ModelUnavailableError
 from app.pipeline.indexer import RetryLaterError
 from app.pipeline.media.storage import LocalMediaStore
@@ -36,12 +39,14 @@ from tests.pipeline.conftest import hold_owner_lock
 from tests.pipeline.harness import Pipeline, add_item, add_user, load
 from tests.pipeline.notices import notice_text
 from tests.pipeline.support import (
+    ScriptedClassifier,
     capture_event,
     open_extraction,
     pipeline_settings,
     structured_reply,
     transcript,
 )
+from tests.pipeline.test_concurrent_steps import GatedTranscriber
 from tests.pipeline.test_worker_deadline import age, no_close, run_burst_worker
 
 STALE_AFTER = timedelta(minutes=30)
@@ -64,6 +69,28 @@ async def new_item(pipeline: Pipeline, *, attempts: int = 0) -> tuple[uuid.UUID,
                 .values(indexing_attempts=attempts, status=ItemStatus.ENRICHING)
             )
     return user_id, item_id
+
+
+@dataclass
+class CancelledOnceSpeechStarts(ScriptedClassifier):
+    """A decision model whose cancelled calls end only once speech-to-text was asked.
+
+    Classify and speech-to-text run at the same time (record 0022), so a try
+    cancelled in classify may already have asked for speech-to-text. Waiting
+    for that call makes it happen on every run, not only on some.
+
+    Attributes:
+        speech_started: Set when speech-to-text is asked.
+    """
+
+    speech_started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def decide(
+        self, state: Sequence[ContentPart], questions: Sequence[Question]
+    ) -> DecisionResult:
+        if self.cancelled_calls > 0:
+            await self.speech_started.wait()
+        return await super().decide(state, questions)
 
 
 def sweeper(pipeline: Pipeline, job_queue: ArqJobQueue) -> StuckItemSweeper:
@@ -327,14 +354,18 @@ async def test_a_run_cancelled_after_a_requeue_never_starts_a_try_past_the_cap(
     # try count starts at 1 again. Try 2 reserves its try, then is cancelled in
     # classify (a worker shutting down); arq runs the job again. That run must
     # find the budget spent and do no model work.
+    # Speech-to-text runs next to classify (record 0022), so a cancelled try may
+    # already have asked for it. Here classify is cancelled only once it has: try 2
+    # makes exactly one call of each, and any call by a later run is a second one.
     max_tries = 2
     _, item_id = await new_item(pipeline, attempts=1)
     await age(pipeline, item_id, STALE_AFTER + timedelta(minutes=1))
-    pipeline.classifier.cancelled_calls = 1
-    pipeline.script(
-        transcripts=[transcript("synthetic speech")],
-        extractions=[structured_reply(open_extraction())],
+    speech = GatedTranscriber([transcript("synthetic speech")], release=None)
+    pipeline.classifier = CancelledOnceSpeechStarts(
+        cancelled_calls=1, speech_started=speech.started
     )
+    pipeline.script(extractions=[structured_reply(open_extraction())])
+    pipeline.primary_stt = speech
     requeued = await pipeline.sweeper(
         job_queue, stale_after_seconds=STALE_AFTER.total_seconds(), max_tries=max_tries
     ).sweep()
@@ -353,7 +384,8 @@ async def test_a_run_cancelled_after_a_requeue_never_starts_a_try_past_the_cap(
 
     item = await load(pipeline.sessions, item_id)
     assert (item.status, item.indexing_attempts) == (ItemStatus.FAILED, max_tries)
-    assert pipeline.primary_stt.calls == []
+    assert len(pipeline.classifier.calls) == 1
+    assert len(pipeline.primary_stt.calls) == 1
     assert pipeline.text_model.requests == []
 
 
