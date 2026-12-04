@@ -1,8 +1,9 @@
-# 0022: The video model for the escalation
+# 0025: The video model for the escalation
 
 - Status: accepted. Muhammed chose `google/gemini-3.5-flash-lite` on 2 Dec 2026 ("Yes, keep it").
 - Date: 2026-12-01; comparison redesigned on 2026-12-02 under Muhammed's decisions, then cut to version A for the budget; run and decided on 2026-12-02
 - Ticket: SAV-61
+- Number: written as 0022, which SAV-65's record also took; SAV-79 moved it to 0025 on 4 Dec 2026, the next number free on `main` and on open work (SAV-48 holds 0024). The content is unchanged.
 
 ## Context
 

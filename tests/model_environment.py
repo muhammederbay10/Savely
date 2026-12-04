@@ -1,6 +1,6 @@
 """The model settings used across tests, as environment variables.
 
-The values are the approved model ids (decision records 0008 and 0022) with dummy
+The values are the approved model ids (decision records 0008 and 0025) with dummy
 endpoints and a dummy key. Nothing here can reach a real provider.
 """
 
