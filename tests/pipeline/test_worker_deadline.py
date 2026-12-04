@@ -18,7 +18,6 @@ and Redis (`TEST_REDIS_URL`).
 import asyncio
 import contextlib
 import signal
-import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
@@ -124,8 +123,8 @@ async def run_burst_worker(
     recording_seconds: float,
     cleanup_reserve_seconds: float,
     job_timeout_seconds: float,
-) -> float:
-    """Run the app's worker until its queue is empty; return how long that took."""
+) -> None:
+    """Run the app's worker until its queue is empty."""
     worker = burst_worker(
         settings,
         redis,
@@ -136,9 +135,7 @@ async def run_burst_worker(
         cleanup_reserve_seconds=cleanup_reserve_seconds,
         job_timeout_seconds=job_timeout_seconds,
     )
-    started = time.monotonic()
     await worker.main()
-    return time.monotonic() - started
 
 
 async def stop_worker(worker: Worker, running: asyncio.Task[None]) -> None:
@@ -214,6 +211,18 @@ async def queue_index_job(job_queue: ArqJobQueue, user_id: uuid.UUID, item_id: u
 
 async def result_of(redis: ArqRedis, item_id: uuid.UUID) -> object:
     return await Job(index_job_id(item_id), redis, _queue_name=INDEXING_QUEUE).result(timeout=5)
+
+
+async def job_seconds(redis: ArqRedis, item_id: uuid.UUID) -> float:
+    """How long the item's finished job ran, by arq's own record of its start and finish.
+
+    That is the span arq's job timeout limits. The worker's own run time isn't:
+    a burst worker also waits for any sweep its cron has queued for the next
+    minute, up to a second ahead, so it depends on the clock (SAV-74).
+    """
+    info = await Job(index_job_id(item_id), redis, _queue_name=INDEXING_QUEUE).result_info()
+    assert info is not None
+    return (info.finish_time - info.start_time).total_seconds()
 
 
 async def age(pipeline: Pipeline, item_id: uuid.UUID, by: timedelta) -> None:
@@ -416,7 +425,7 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
     caplog.set_level("INFO", logger="app.pipeline")
 
     try:
-        elapsed = await run_burst_worker(
+        await run_burst_worker(
             settings,
             ingestion_redis,
             pipeline.indexer(run_deadline_seconds=1.5, failure_recording_seconds=0.3, max_tries=1),
@@ -432,7 +441,7 @@ async def test_a_last_try_that_cannot_write_failed_is_repaired_by_a_later_sweep(
 
     assert await result_of(ingestion_redis, item_id) == "failed"
     # The job ended itself, before arq's limit, while the owner's row was locked.
-    assert elapsed < 3.0
+    assert await job_seconds(ingestion_redis, item_id) < 3.0
     assert any(record.message == "indexing_failure_not_recorded" for record in caplog.records)
     stranded = await load(pipeline.sessions, item_id)
     assert (stranded.status, stranded.indexing_attempts) == (ItemStatus.ENRICHING, 1)
