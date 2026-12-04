@@ -10,6 +10,7 @@ import time
 import uuid
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.search.fallback import FallbackLevel
@@ -70,11 +71,26 @@ async def _seed(session: AsyncSession, *, resolved: bool) -> uuid.UUID:
     return user.id
 
 
+async def _analyze_seeded_tables(session: AsyncSession, *, resolved: bool) -> None:
+    """Give the planner statistics of the seeded rows, as autoanalyze has of real saves.
+
+    The rows are never committed, so autoanalyze never counts them. Mid-suite,
+    autovacuum may already have recorded the shared test tables as empty, and
+    the planner then picks nested loops that grow with the square of the rows
+    (SAV-73). `ANALYZE` in the test's transaction counts its own rows. Only the
+    seeded tables are analyzed: the row count it records outlives the rollback.
+    """
+    seeded = (SavedItem, ItemEntity, Entity) if resolved else (SavedItem,)
+    tables = ", ".join(model.__tablename__ for model in seeded)
+    await session.execute(text(f"ANALYZE {tables}"))
+
+
 @pytest.mark.parametrize("resolved", [True, False], ids=["entities", "area-hints"])
 async def test_a_typical_filtered_vector_search_takes_under_200_ms(
     db_session: AsyncSession, resolved: bool
 ) -> None:
     user_id = await _seed(db_session, resolved=resolved)
+    await _analyze_seeded_tables(db_session, resolved=resolved)
     query = SearchQuery(
         user_id=user_id,
         collection="Food",
