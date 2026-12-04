@@ -572,7 +572,7 @@ To see it on your machine, make one save fail on purpose while the text model (w
 
 ## Models
 
-Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7), and the escalation model's in [0022](decisions/0022-video-model.md) (SAV-61); how the clients work is in [0010](decisions/0010-model-clients.md).
+Every model call goes through [OpenRouter](https://openrouter.ai) with one key, and every model sits behind a small interface in [`app/models/base.py`](../app/models/base.py). Which model serves a role is a setting, so a model is swapped in `.env` without a code change. The choices and their measurements are in decision record 0008 (SAV-7), and the escalation model's in [0025](decisions/0025-video-model.md) (SAV-61); how the clients work is in [0010](decisions/0010-model-clients.md).
 
 | Interface | Role | Model (setting) | Endpoint |
 |---|---|---|---|
@@ -664,7 +664,7 @@ The model clients read these variables through `ModelSettings` in [`app/config/m
 | `TEXT_MODEL`, `TEXT_TIMEOUT_SECONDS` | Text model id (`deepseek/deepseek-v4.1-flash`, undated: see [dated model ids](#the-deepseek-provider-pin)) and the time limit of one request, which also bounds the model-record read |
 | `TEXT_MODEL_PROVIDER` | The one provider endpoint that may serve the text model, as an OpenRouter slug (`coreweave/fp8`). Must be hosted outside China. See [The DeepSeek provider pin](#the-deepseek-provider-pin) |
 | `TEXT_MODEL_PROVIDER_NAME` | The name OpenRouter reports for that provider in a reply's routing metadata (`CoreWeave`). A reply not proven to come from it is discarded |
-| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-3.5-flash-lite`, chosen in record 0022) and the time limit of one request |
+| `ESCALATION_MODEL`, `ESCALATION_TIMEOUT_SECONDS` | Video model id (`google/gemini-3.5-flash-lite`, chosen in record 0025) and the time limit of one request |
 | `TRANSCRIPTION_MODEL`, `TRANSCRIPTION_RESPONSE_FORMAT` | Default speech-to-text model (`microsoft/mai-transcribe-2`) and its response format: `verbose_json` (with language and timestamps) or `json` |
 | `TRANSCRIPTION_FALLBACK_MODEL`, `TRANSCRIPTION_FALLBACK_RESPONSE_FORMAT` | The model asked when the default fails or returns no words (`openai/gpt-transcribe`, which only accepts `json`) |
 | `TRANSCRIPTION_TIMEOUT_SECONDS` | Time limit of one transcription request, for either model |
