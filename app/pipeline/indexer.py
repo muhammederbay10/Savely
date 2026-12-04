@@ -1,10 +1,17 @@
 """Indexes one saved item: runs the steps, keeps each result, and resumes after a failure.
 
 The steps (`docs/ARCHITECTURE.md` §3.3): fetch → classify and speech-to-text at
-the same time → extract (with the escalation) → normalize → embed, then the
-item is `done` and the save note the extraction wrote is sent. Classify and
-speech-to-text both need only the fetched media, and neither reads the other's
-result. Resolving entities (SAV-15) will go between normalize and embed.
+the same time → extract (with the video model when the text isn't enough) →
+normalize → embed, then the item is `done` and the save note the extraction
+wrote is sent. Classify and speech-to-text both need only the fetched media,
+and neither reads the other's result. Resolving entities (SAV-15) will go
+between normalize and embed.
+
+**The type check** (decision record 0023) opens the normalize step: when the
+video model described a post of a built-in type without naming an entity, the
+decision model checks the type once more, and a dropped type leaves only the
+shared fields (summary, category, tags). It runs after the extraction was
+recorded, so a failed check is tried again without another video call.
 
 **Status:** `pending → enriching → done | failed`. `needs_user` is set by the
 resolver's "which one?" question (SAV-15).
@@ -36,8 +43,8 @@ as ingestion does, and stops if the user or the item is gone. Media the fetch
 step stored for a user who was deleted meanwhile is erased again.
 
 **Logs** hold ids, the type, outcomes and costs, never content. Each indexed
-item logs whether it was escalated and what its model calls cost, which gives
-the escalation rate and the cost per item.
+item logs whether it was escalated, why, and what its model calls cost, which
+gives the escalation rate and the cost per item.
 
 **Timing** (SAV-40). Each run logs `indexing_run_timed`, and each part of it
 `indexing_step_timed`: `start` (the payload, the item and the reserved try),
@@ -94,15 +101,21 @@ from app.pipeline.recovery.runs import (
     recipient_of,
     record_step,
 )
-from app.pipeline.steps.classify import Classification, PostClassifier
+from app.pipeline.steps.classify import Classification, PostClassifier, TypeCheck
 from app.pipeline.steps.confirm import Confirmation, ConfirmationStatus, SaveConfirmer
 from app.pipeline.steps.embed import ItemEmbedder
 from app.pipeline.steps.extract import ExtractionResult, Extractor, PostText
 from app.pipeline.steps.fetch import MediaDownloadError, MediaFetcher, MediaKind, StoredMedia
 from app.pipeline.steps.transcribe import SpeechOutcome, SpeechToText
 from app.pipeline.vocabulary.normalize import PROVENANCE_VALUES, Normalizer, raw_values_of
-from app.pipeline.vocabulary.open_values import find_open_values, item_values, set_value
+from app.pipeline.vocabulary.open_values import (
+    SHARED_FIELDS,
+    find_open_values,
+    item_values,
+    set_value,
+)
 from app.pipeline.vocabulary.store import apply_item_values
+from app.types.base import Extraction
 from app.types.registry import ContentTypeRegistry
 
 logger = logging.getLogger(__name__)
@@ -136,6 +149,8 @@ _DESCRIBED_ERRORS: Final = (
 )
 # The name of the work before the first step, in logs: reading the payload and the item.
 _START: Final = "start"
+# The key of the type check in the normalize step's output (decision record 0023).
+TYPE_CHECK: Final = "type_check"
 _RESUMABLE_STATUSES: Final = frozenset({ItemStatus.PENDING, ItemStatus.ENRICHING})
 # Timing records (`docs/development.md`, "Timing"): their messages, the parts of
 # a run that are not steps of their own, and the outcomes a record can have.
@@ -604,13 +619,13 @@ class ItemIndexer:
             extraction = await self._extract(run, classification, post, media)
             timer.fields["escalation"] = extraction.escalation
         with _timed_step(Step.NORMALIZE, run):
-            summary = await self._normalize(run, classification, extraction)
+            summary, type_name = await self._normalize(
+                run, classification.type_name, extraction, post
+            )
         with _timed_step(Step.EMBED, run):
             await self._embed(run, summary, transcript)
         with _timed_step(FINISH, run):
-            await self._finish(
-                run, media, classification, extraction, has_speech=transcript is not None
-            )
+            await self._finish(run, media, type_name, extraction, has_speech=transcript is not None)
         with _timed_step(Step.CONFIRM, run) as timer:
             confirmation = await self._confirm(run, event, extraction)
             if confirmation is not None:
@@ -740,17 +755,29 @@ class ItemIndexer:
         return extraction
 
     async def _normalize(
-        self, run: _Run, classification: Classification, extraction: ExtractionResult
-    ) -> str:
+        self, run: _Run, type_name: str | None, extraction: ExtractionResult, post: PostText
+    ) -> tuple[str, str | None]:
+        """Check the type against what the video model saw, then normalize the open values.
+
+        The type check runs here, after the extraction was recorded, so a
+        failed check is tried again without asking the video model again.
+
+        Returns:
+            The item's summary and its built-in type.
+        """
         output = run.resume(Step.NORMALIZE)
         if output is not None:
             async with self._sessions() as session:
                 item = await load_item(session, run.item_id)
             if item is None or item.summary is None:
                 raise _ItemGoneError
-            return item.summary
-        schema = self._registry.extraction_schema(classification.type_name)
+            return item.summary, item.type
         document = copy.deepcopy(extraction.document)
+        check = await self._check_type(run, type_name, extraction, post)
+        if check is not None and not check.kept:
+            type_name = None
+            document = {name: document[name] for name in SHARED_FIELDS}
+        schema = self._registry.extraction_schema(type_name)
         open_values = find_open_values(schema, document)
         normalization = await self._steps.normalizer.normalize(open_values)
         run.count(normalization.costs)
@@ -761,7 +788,9 @@ class ItemIndexer:
             open_value.path: normalization.values[open_value.path].provenance(open_value.field)
             for open_value in open_values
         }
+        costs = normalization.costs if check is None else check.costs + normalization.costs
         async with self._locked(run) as (session, item):
+            item.type = type_name
             await apply_item_values(session, item, values, raw_values=raw_values_of(open_values))
             await record_step(
                 session,
@@ -770,14 +799,35 @@ class ItemIndexer:
                 RunStatus.DONE,
                 output={
                     PROVENANCE_VALUES: provenance,
-                    "costs": normalization.costs.to_output(),
+                    TYPE_CHECK: None if check is None else check.to_output(),
+                    "costs": costs.to_output(),
                     "prompts_version": self._prompts.version,
                 },
             )
         await self._steps.normalizer.verify_aliases(
             normalization.confident_alias_ids(self._alias_min_probability)
         )
-        return values.summary
+        return values.summary, type_name
+
+    async def _check_type(
+        self, run: _Run, type_name: str | None, extraction: ExtractionResult, post: PostText
+    ) -> TypeCheck | None:
+        """Ask whether a built-in type still fits, when the video model described the post.
+
+        Returns:
+            The check, or `None` when the post has no built-in type or the kept
+            answer is not the video model's unnamed description.
+        """
+        if type_name is None or not extraction.described_without_entity:
+            return None
+        seen = Extraction.model_validate(
+            {name: extraction.document[name] for name in SHARED_FIELDS}
+        )
+        check = await self._steps.classifier.check_type(
+            type_name, seen, post.caption, post.collection
+        )
+        run.count(check.costs)
+        return check
 
     async def _embed(self, run: _Run, summary: str, transcript: str | None) -> None:
         if run.resume(Step.EMBED) is not None:
@@ -798,7 +848,7 @@ class ItemIndexer:
         self,
         run: _Run,
         media: StoredMedia,
-        classification: Classification,
+        type_name: str | None,
         extraction: ExtractionResult,
         *,
         has_speech: bool,
@@ -809,11 +859,12 @@ class ItemIndexer:
             "saved_item_indexed",
             extra={
                 "saved_item_id": str(run.item_id),
-                "type": classification.type_name,
+                "type": type_name,
                 "media": media.kind,
                 "has_speech": has_speech,
                 "escalation": extraction.escalation,
                 "escalated": extraction.escalation.was_called,
+                "escalation_reason": extraction.escalation_reason,
                 "cost_usd": run.costs.cost_usd,
                 "model_calls": run.costs.calls,
                 "unpriced_model_calls": run.costs.unpriced_calls,

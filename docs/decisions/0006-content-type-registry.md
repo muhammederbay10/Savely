@@ -47,7 +47,7 @@ The first version of this ticket declared closed lists: the 39 Istanbul district
 
 ## Consequences
 
-- **SAV-14 (pipeline):** builds the type choice from each type's `name` and `description` plus "none of these", and gets the schema from `CONTENT_TYPES.extraction_schema(type_or_none)`. The normalization step walks the extraction and its mentions and normalizes the fields that `vocabulary_fields` lists. The escalation applies when the type has a resolver and `entities` is empty.
+- **SAV-14 (pipeline):** builds the type choice from each type's `name` and `description` plus "none of these", and gets the schema from `CONTENT_TYPES.extraction_schema(type_or_none)`. The normalization step walks the extraction and its mentions and normalizes the fields that `vocabulary_fields` lists. The escalation applies when the type has a resolver and `entities` is empty (SAV-64 widened this: the video model is asked whenever the text isn't enough, see record 0023).
 - **SAV-15 (resolvers):** provides the resolvers named `google_places` and `tmdb`. Genres from TMDB go through the `genre` vocabulary field. Price levels and streaming platforms are stored as the resolvers give them, for the user's country.
 - **SAV-16 (search):** reads `search_filters` to check a search's `filters`. It normalizes a `value` against the user's own values and the vocabulary, matches an `area` against every address level, and decides how each filter is queried.
 - **SAV-9 (schema):** the vocabulary field names used here are `category`, `tag`, `cuisine`, `genre`, `subject`, `format` and `exam`.

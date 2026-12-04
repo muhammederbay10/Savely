@@ -37,6 +37,9 @@ from tests.pipeline.support import (
 )
 
 RECIPIENT_PREFIX = "1000000000000141"
+# A caption the text model reads: a post with no caption and no speech would go
+# straight to the video model (decision record 0023), and these tests are about the note.
+CAPTION = "Synthetic caption"
 
 
 @pytest.fixture
@@ -86,7 +89,7 @@ async def save(
     )
     user_id = await add_user(pipeline.sessions, language=language)
     item_id = await add_item(
-        pipeline.sessions, pipeline, capture_event(user_id), collection=collection
+        pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION), collection=collection
     )
 
     await pipeline.indexer().index(user_id, item_id)
@@ -208,7 +211,7 @@ async def test_a_retry_after_the_extraction_sends_the_note_without_asking_the_mo
     outage = ModelUnavailableError("synthetic outage", operation="embed", model="fake/embed")
     pipeline.embedder = FakeEmbedder(dimensions=TEST_EMBEDDING_DIMENSION, error=outage)
     user_id = await add_user(pipeline.sessions, language="de")
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     with pytest.raises(RetryLaterError):
         await pipeline.indexer().index(user_id, item_id)
@@ -230,7 +233,7 @@ async def test_a_reply_that_leaves_the_note_key_out_still_saves_and_sends_the_fa
         extractions=[reply_without_save_note(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions, language="ar")
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     outcome = await pipeline.indexer().index(user_id, item_id)
 

@@ -58,7 +58,7 @@ class ModelSettings(BaseSettings):
             in a response's `provider` field (`TEXT_MODEL_PROVIDER_NAME`). A
             reply that names another provider is discarded.
         text_timeout_seconds: Time limit of one text request (`TEXT_TIMEOUT_SECONDS`).
-        escalation_model: Video model for the rare escalation (`ESCALATION_MODEL`).
+        escalation_model: Video model, asked when the text isn't enough (`ESCALATION_MODEL`).
         escalation_timeout_seconds: Time limit of one escalation request
             (`ESCALATION_TIMEOUT_SECONDS`).
         transcription_model: Default speech-to-text model (`TRANSCRIPTION_MODEL`).

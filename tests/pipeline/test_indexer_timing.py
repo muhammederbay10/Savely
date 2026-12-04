@@ -51,6 +51,9 @@ EVERY_PART = [
 PRIVATE_CAPTION = "synthetic private caption"
 PRIVATE_SPEECH = "synthetic private speech"
 SILENT = MediaProbe(has_video=True, has_audio=False, duration_seconds=9)
+# With no caption and no speech the text model is skipped (decision record 0023);
+# tests that time the text model's call give the post a caption.
+CAPTION = "Synthetic caption"
 
 
 @pytest.fixture
@@ -140,7 +143,7 @@ async def test_the_fetch_phases_and_every_model_call_are_timed_within_their_step
         ],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     await pipeline.indexer(timed_models=True).index(user_id, item_id)
 
@@ -242,7 +245,7 @@ async def test_a_failed_transcription_is_timed_as_failed_and_the_run_as_indexed(
         extractions=[structured_reply(open_extraction())],
     )
     user_id = await add_user(pipeline.sessions)
-    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id))
+    item_id = await add_item(pipeline.sessions, pipeline, capture_event(user_id, caption=CAPTION))
 
     assert await pipeline.indexer().index(user_id, item_id) is IndexOutcome.INDEXED
 

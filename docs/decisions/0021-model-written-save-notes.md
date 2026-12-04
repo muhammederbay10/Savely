@@ -41,3 +41,13 @@ The note must work for every type and every language, from the extracted values,
 1. Is the 📁 mark right for a collection you typed ("… · 📁 Food")? The alternative that keeps the user's language is a model-written "in Food" when the collection is known at extraction time, with the mark only when it arrives later.
 2. Is "Saved" the right English fallback note? It says nothing about the item; it is sent only when the model wrote no usable note.
 3. The separate collection confirmation ("Saved to Food") still uses the fixed English/Turkish wording, English for other languages. Should it become model-written too, in a follow-up?
+
+## Update: the rule has no example notes (SAV-64, 3 Dec 2026)
+
+On posts with no caption and no speech, which go straight to the video model (record 0023), the video model wrote 3 of 6 notes in English for a Turkish user in the live checks of 3 Dec: it copied the English example notes of the rule ("Saved: White Pizza, …"). A test on Muhammed's stored reels and saves (about $0.43) compared five wordings; he approved the one without examples on 3 Dec 2026 (prompts `2026-12-03.3`, SAV-64 comment `01a23d99-dcf4-7435-8ba4-99fa7b9e1ba0`):
+
+- The note is written in the language given as `Note language`, also when the post has no words or another language, and it starts with the word for "Saved" in that language and a colon. The form is described in words; there are no example notes, in the rule or in the schema description.
+- A list post's note says how many of what it lists, without naming them. Opinions and prices are left out. It is one line, under 15 words, with no full stop at the end.
+- Only the note follows the note language; the category, tags and every other open value stay in English.
+
+Points 1, 3, 5 and 6 above still hold. In the test, video-only notes were in Turkish 32 of 32 times (18 of 32 before), and real saves' notes were in the requested language 51 of 51 times, with English categories. Style costs: a few English notes without the colon, one Turkish note starting "Kaydettiniz:", and one English note that dropped a name once.

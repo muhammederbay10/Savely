@@ -69,7 +69,7 @@ async def test_three_reels_in_a_row_each_get_a_confirmation_quoting_their_own_re
         extractions=[structured_reply(open_extraction())] * REELS_IN_A_ROW,
     )
     user_id = await add_user(pipeline.sessions)
-    events = [capture_event(user_id), capture_event(user_id), capture_event(user_id)]
+    events = [capture_event(user_id, caption="Synthetic car review") for _ in range(REELS_IN_A_ROW)]
     events[1] = events[1].model_copy(update={"source_message_id": collection_save_message_id()})
     item_ids = [await add_item(pipeline.sessions, pipeline, event) for event in events]
 
